@@ -57,7 +57,7 @@ jobs:
         run: |
           ./unixnu ipsw fetch StaticTrustCache "Cryptex1,SystemTrustCache" "Cryptex1,AppTrustCache"
           ls -l out/ipsw/24A446/
-          python3 scripts/bundle-ipsw-trust.py ../device/base-24A446.trustcache out/ipsw/24A446/*
+          python3 scripts/bundle-ipsw-trust.py ../device/base-24A446.trustcache out/ipsw/24A446/*.trustcache
       - name: Package and seal roots for operator
         run: |
           S="$GITHUB_WORKSPACE/device/nativemali/drivers/ipados27-nativemali/m2d-scripts"
