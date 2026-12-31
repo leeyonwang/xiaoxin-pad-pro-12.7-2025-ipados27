@@ -16,6 +16,8 @@ env:
   HOMEBREW_NO_ENV_HINTS: 1
   UNIXNU_DEVICE: ${{ github.workspace }}/device
   DEFCONFIG: bootstrap_defconfig
+  UNIXNU_XNU_ARCH: arm64e
+  XNU_EXTRA_CFLAGS: "-Wno-reserved-identifier -Wno-pre-c11-compat -Wno-missing-designated-field-initializers -Wno-suggest-override -Wno-unnecessary-virtual-specifier -Wno-suggest-destructor-override -Wno-ms-bitfield-padding -D__ARM_ARCH_8_2__=1 -D__ARM_ARCH_8_3__=1 -D__ARM_ARCH_8_4__=1 -D__ARM_ARCH_8_5__=1"
   FRAMEWORK_REVISION: 5dc00d201496a1e7a72d1f5db23f041eb94ace1c
   OS_VOLUME_UUID: 2F8E6EED-68D5-4261-B8A3-12571BAA2DD4
   SYSTEMOS_VOLUME_UUID: F914C62A-AD00-47C6-8281-5746291C339A
@@ -62,6 +64,8 @@ jobs:
           echo "DEVELOPER_DIR=$XCODE_APP/Contents/Developer" >> "$GITHUB_ENV"
           export DEVELOPER_DIR="$XCODE_APP/Contents/Developer"
           xcodebuild -version
+          echo '--- diag clang arch macros ---'
+          xcrun clang -arch arm64e -dM -E -x c /dev/null | grep -E '__ARM_ARCH|__arm64e__' || true
           brew install llvm lld mtools dtc openssl@3 zstd
           if ! command -v unifdef >/dev/null; then
             brew install unifdef
@@ -132,7 +136,9 @@ jobs:
         working-directory: framework
         env:
           GITHUB_TOKEN: ${{ github.token }}
-        run: ./unixnu build kernel
+        run: |
+          echo "diag UNIXNU_XNU_ARCH=$UNIXNU_XNU_ARCH"
+          ./unixnu build kernel
 
       - name: Build v20at BOE iPadOS 27 kernel (DMCA-clean placeholders)
         id: v20at
