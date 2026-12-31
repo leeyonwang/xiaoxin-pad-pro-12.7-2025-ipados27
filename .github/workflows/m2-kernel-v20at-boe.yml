@@ -17,11 +17,11 @@ env:
   UNIXNU_DEVICE: ${{ github.workspace }}/device
   DEFCONFIG: bootstrap_defconfig
   UNIXNU_XNU_ARCH: arm64e
-  XNU_EXTRA_CFLAGS: "-Wno-reserved-identifier -Wno-pre-c11-compat -Wno-missing-designated-field-initializers -Wno-suggest-override -Wno-unnecessary-virtual-specifier -Wno-suggest-destructor-override -Wno-ms-bitfield-padding -D__ARM_ARCH_8_2__=1 -D__ARM_ARCH_8_3__=1 -D__ARM_ARCH_8_4__=1 -D__ARM_ARCH_8_5__=1"
+  XNU_EXTRA_CFLAGS: "-Wno-reserved-identifier -Wno-pre-c11-compat -Wno-missing-designated-field-initializers -Wno-suggest-override -Wno-suggest-destructor-override -Wno-ms-bitfield-padding -D__ARM_ARCH_8_2__=1 -D__ARM_ARCH_8_3__=1 -D__ARM_ARCH_8_4__=1 -D__ARM_ARCH_8_5__=1"
   FRAMEWORK_REVISION: 5dc00d201496a1e7a72d1f5db23f041eb94ace1c
   OS_VOLUME_UUID: 2F8E6EED-68D5-4261-B8A3-12571BAA2DD4
   SYSTEMOS_VOLUME_UUID: F914C62A-AD00-47C6-8281-5746291C339A
-  DATA_VOLUME_UUID: 77CF13A5-8F25-462A-B2A3-B5A95F2B01C5
+  DATA_VOLUME_UUID: D2B26965-FCA3-4260-AA8C-8B1C90D2413D
 
 defaults:
   run:
