@@ -1,0 +1,61 @@
+name: M2 ipa-installer WiFi agent
+
+on:
+  workflow_dispatch:
+  push:
+    branches: ["**"]
+    paths:
+      - "nativemali/drivers/ipados27-nativemali/ipa-installer/**"
+      - ".github/workflows/m2-ipa-installer.yml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: tb375fc-m2-ipa-installer-${{ github.ref }}
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  build:
+    runs-on: macos-26
+    timeout-minutes: 20
+    steps:
+      - name: Check out sources
+        uses: actions/checkout@v4
+        with:
+          path: device
+          persist-credentials: false
+
+      - name: Select Xcode 26
+        run: |
+          if [ -d /Applications/Xcode_26.6.app ]; then
+            sudo xcode-select -s /Applications/Xcode_26.6.app
+          else
+            X=$(ls -d /Applications/Xcode_26*.app 2>/dev/null | sort -V | tail -n 1)
+            [ -n "$X" ] || X=/Applications/Xcode.app
+            sudo xcode-select -s "$X"
+          fi
+          xcodebuild -version
+
+      - name: Build & 4K-sign tb375fc-ipa-install (arm64e, WiFi agent)
+        run: |
+          set -euo pipefail
+          IPADIR="$GITHUB_WORKSPACE/device/nativemali/drivers/ipados27-nativemali/ipa-installer"
+          python3 "$IPADIR/build_ipa_installer.py"
+          codesign --verify --strict "$IPADIR/tb375fc-ipa-install"
+          file "$IPADIR/tb375fc-ipa-install"
+          cat "$IPADIR/build.json"
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ipa-install-wifi-agent-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            device/nativemali/drivers/ipados27-nativemali/ipa-installer/tb375fc-ipa-install
+            device/nativemali/drivers/ipados27-nativemali/ipa-installer/build.json
+            device/nativemali/drivers/ipados27-nativemali/ipa-installer/com.tb375fc.ipainstall.plist
+          if-no-files-found: error

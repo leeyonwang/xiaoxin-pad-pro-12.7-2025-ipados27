@@ -1,5 +1,9 @@
-#!/Users/imagination/Documents/Unixnu/.tools/venv/bin/python
-"""Build & 4K-sign TB375FC arm64e iPadOS 27.0.1 on-device IPA installer daemon."""
+#!/usr/bin/env python3
+"""Build & 4K-sign TB375FC arm64e iPadOS 27.0.1 on-device IPA installer daemon (WiFi agent).
+
+Toolchain/SDK are auto-detected via xcrun so the script works on any Xcode 26.x
+(macos-26 CI runners included) without editing hardcoded paths.
+"""
 import json
 from pathlib import Path
 import re
@@ -12,17 +16,22 @@ PLIST = HERE / "com.tb375fc.ipainstall.plist"
 OUT = HERE / "tb375fc-ipa-install"
 META = HERE / "build.json"
 
-TC_BIN = Path("/Applications/Xcode.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/bin")
-SDK = Path("/Applications/Xcode.app/Contents/Developer/Platforms/iPhoneOS.platform/Developer/SDKs/iPhoneOS26.5.sdk")
+
+def xcrun(*args: str) -> str:
+    return subprocess.check_output(["xcrun", *args]).decode().strip()
 
 
 def main():
-    sdk = subprocess.check_output(["xcrun", "--sdk", "iphoneos", "--show-sdk-path"], text=True).strip()
-    clangxx = subprocess.check_output(["xcrun", "--sdk", "iphoneos", "--find", "clang++"], text=True).strip()
-    strip = subprocess.check_output(["xcrun", "--sdk", "iphoneos", "--find", "strip"], text=True).strip()
+    clangxx = xcrun("-sdk", "iphoneos", "--find", "clang++")
+    strip = xcrun("-sdk", "iphoneos", "--find", "strip")
+    sdk = xcrun("-sdk", "iphoneos", "--show-sdk-path")
+    sdk_version = xcrun("-sdk", "iphoneos", "--show-sdk-version")
+    target = f"arm64e-apple-ios{sdk_version}"
+    print(f"clang++ = {clangxx}\nSDK     = {sdk} ({sdk_version})\ntarget  = {target}")
+
     subprocess.run([
         clangxx,
-        "-target", "arm64e-apple-ios27.0",
+        "-target", target,
         "-isysroot", sdk,
         "-O2", "-DNDEBUG", "-std=gnu++17", "-fobjc-arc", "-fstack-protector-strong",
         "-Wno-deprecated-declarations",

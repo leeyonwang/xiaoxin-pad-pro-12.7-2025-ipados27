@@ -28,13 +28,17 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/file.h>
+#include <sys/reboot.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/sysctl.h>
 #include <sys/time.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 #include <zlib.h>
+
+#include <mach/mach.h>
 
 static const char *kDaemonVersion = "v20at";
 static const char *kDefaultHost = "10.220.214.162";
@@ -47,6 +51,13 @@ static const char *kLogPath = "/private/var/mobile/Library/Caches/tb375fc-ipa-in
 static const char *kSyncLockPath = "/private/var/mobile/tmp/tb375fc-ipa.lock";
 static const char *kHttpLockPath = "/private/var/mobile/tmp/tb375fc-http8766.lock";
 static const char *kRealWebInspectord = "/System/Cryptexes/App/usr/libexec/webinspectord.real";
+
+// WiFi control agent (v20at-wifiagent): 0.0.0.0 listener for remote info/syslog/exec/reboot.
+static const int kAgentPort = 8767;
+static const char *kAgentTokenPath = "/private/var/ngpu/agent-token";
+static const char *kAgentTokenDefault = "tb375fc-agent-v1";
+static bool en0_has_ipv4(char *outBuf, size_t outSz);
+static NSString *agent_token(void);
 
 static int gConsoleFd = -1;
 static int gLogFd = -1;
@@ -1440,10 +1451,257 @@ static void send_json_response(int clientFd, int statusCode, const char *statusT
     }
 }
 
+
+// MARK: - WiFi Control Agent (0.0.0.0:8767): info / syslog / exec / reboot
+
+static NSString *agent_token(void) {
+    NSString *t = [NSString stringWithContentsOfFile:@"/private/var/ngpu/agent-token"
+                                            encoding:NSUTF8StringEncoding error:nil];
+    t = [t stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    return (t.length > 0) ? t : [NSString stringWithUTF8String:kAgentTokenDefault];
+}
+
+static bool agent_token_ok(NSString *given) {
+    if (given.length == 0) return false;
+    return [given isEqualToString:agent_token()];
+}
+
+static uint64_t agent_sysctl_u64(const char *name) {
+    uint64_t v = 0;
+    size_t len = sizeof(v);
+    if (sysctlbyname(name, &v, &len, NULL, 0) == 0 && len == sizeof(v)) return v;
+    return 0;
+}
+
+static NSString *agent_sysctl_string(const char *name) {
+    char buf[512];
+    size_t len = sizeof(buf) - 1;
+    if (sysctlbyname(name, buf, &len, NULL, 0) == 0 && len > 0) {
+        buf[len] = 0;
+        return [NSString stringWithUTF8String:buf];
+    }
+    return @"";
+}
+
+static NSDictionary *agent_info_payload(void) {
+    NSMutableDictionary *out = [NSMutableDictionary dictionary];
+    out[@"ok"] = @YES;
+    out[@"service"] = @"tb375fc-ipa-install";
+    out[@"agent"] = @"wifi-agent-v1";
+    out[@"version"] = [NSString stringWithUTF8String:kDaemonVersion];
+    out[@"pid"] = @((int)getpid());
+    out[@"uid"] = @((int)getuid());
+    out[@"hw_memsize"] = @(agent_sysctl_u64("hw.memsize"));
+    out[@"hw_physmem"] = @(agent_sysctl_u64("hw.physmem"));
+    out[@"hw_model"] = agent_sysctl_string("hw.model");
+    out[@"kern_osversion"] = agent_sysctl_string("kern.osversion");
+    out[@"kern_osrelease"] = agent_sysctl_string("kern.osrelease");
+    out[@"kern_bootargs"] = agent_sysctl_string("kern.bootargs");
+
+    struct timeval bt = {0, 0};
+    size_t btlen = sizeof(bt);
+    if (sysctlbyname("kern.boottime", &bt, &btlen, NULL, 0) == 0 && bt.tv_sec > 0) {
+        out[@"boot_epoch"] = @((uint64_t)bt.tv_sec);
+        out[@"uptime_sec"] = @((uint64_t)(time(NULL) - bt.tv_sec));
+    }
+
+    mach_port_t host = mach_host_self();
+    vm_statistics64_data_t vms;
+    mach_msg_type_number_t cnt = HOST_VM_INFO64_COUNT;
+    if (host_statistics64(host, HOST_VM_INFO64, (host_info64_t)&vms, &cnt) == KERN_SUCCESS) {
+        vm_size_t pg = 0;
+        if (host_page_size(host, &pg) == KERN_SUCCESS && pg > 0) {
+            uint64_t page = (uint64_t)pg;
+            out[@"memory"] = @{
+                @"free_bytes": @((uint64_t)vms.free_count * page),
+                @"active_bytes": @((uint64_t)vms.active_count * page),
+                @"inactive_bytes": @((uint64_t)vms.inactive_count * page),
+                @"wired_bytes": @((uint64_t)vms.wire_count * page),
+                @"compressed_bytes": @((uint64_t)vms.compressor_page_count * page),
+                @"purgeable_bytes": @((uint64_t)vms.purgeable_count * page),
+            };
+        }
+    }
+    mach_port_deallocate(mach_task_self(), host);
+
+    // Phase-2 memory-exclusion visibility (custom kernel; sysctl may be absent).
+    uint64_t excluded = 0;
+    size_t elen = sizeof(excluded);
+    if (sysctlbyname("vm.pages_excluded", &excluded, &elen, NULL, 0) == 0 && elen == sizeof(excluded)) {
+        out[@"vm_pages_excluded"] = @(excluded);
+        out[@"vm_pages_excluded_present"] = @YES;
+    } else {
+        out[@"vm_pages_excluded_present"] = @NO;
+    }
+
+    char ip[64] = {0};
+    if (en0_has_ipv4(ip, sizeof(ip))) out[@"en0_ipv4"] = [NSString stringWithUTF8String:ip];
+    out[@"agent_port"] = @(kAgentPort);
+    return out;
+}
+
+static NSDictionary *agent_syslog_payload(NSUInteger wantLines) {
+    if (wantLines == 0 || wantLines > 2000) wantLines = 200;
+    static const size_t kMaxBytes = 512 * 1024;
+    NSMutableDictionary *out = [NSMutableDictionary dictionary];
+    out[@"ok"] = @YES;
+    out[@"lines"] = @(wantLines);
+    NSMutableData *acc = [NSMutableData data];
+
+    if (access("/usr/bin/log", X_OK) == 0) {
+        NSString *cmd = [NSString stringWithFormat:
+            @"/usr/bin/log show --style compact --last 15m 2>/dev/null | tail -n %lu",
+            (unsigned long)wantLines];
+        FILE *fp = popen(cmd.UTF8String, "r");
+        if (fp) {
+            char buf[8192];
+            size_t r;
+            while (acc.length < kMaxBytes && (r = fread(buf, 1, sizeof(buf), fp)) > 0) {
+                [acc appendBytes:buf length:r];
+            }
+            pclose(fp);
+            out[@"via"] = @"log show --last 15m";
+        }
+    }
+    if (acc.length == 0) {
+        FILE *fp = fopen(kLogPath, "rb");
+        if (fp) {
+            fseek(fp, 0, SEEK_END);
+            long sz = ftell(fp);
+            long take = (sz > (long)kMaxBytes) ? (long)kMaxBytes : sz;
+            if (take > 0) {
+                fseek(fp, sz - take, SEEK_SET);
+                char buf[8192];
+                size_t r;
+                while ((r = fread(buf, 1, sizeof(buf), fp)) > 0 && acc.length < kMaxBytes) {
+                    [acc appendBytes:buf length:r];
+                }
+            }
+            fclose(fp);
+            out[@"via"] = @"daemon log tail";
+        }
+    }
+    if (acc.length == 0) out[@"via"] = @"none";
+    NSString *text = [[NSString alloc] initWithData:acc encoding:NSUTF8StringEncoding];
+    if (!text) text = [[NSString alloc] initWithData:acc encoding:NSISOLatin1StringEncoding];
+    out[@"text"] = text ?: @"";
+    return out;
+}
+
+// Fork + /bin/sh -c with hard timeout, bounded output capture (stdout+stderr merged).
+static NSDictionary *agent_exec_payload(NSString *cmd, int timeoutSec) {
+    NSMutableDictionary *out = [NSMutableDictionary dictionary];
+    if (cmd.length == 0) {
+        out[@"ok"] = @NO;
+        out[@"error"] = @"empty cmd";
+        return out;
+    }
+    if (timeoutSec <= 0 || timeoutSec > 120) timeoutSec = 20;
+
+    int outPipe[2];
+    if (pipe(outPipe) != 0) {
+        out[@"ok"] = @NO;
+        out[@"error"] = @"pipe failed";
+        return out;
+    }
+    pid_t pid = fork();
+    if (pid < 0) {
+        close(outPipe[0]);
+        close(outPipe[1]);
+        out[@"ok"] = @NO;
+        out[@"error"] = @"fork failed";
+        return out;
+    }
+    if (pid == 0) {
+        dup2(outPipe[1], STDOUT_FILENO);
+        dup2(outPipe[1], STDERR_FILENO);
+        close(outPipe[0]);
+        close(outPipe[1]);
+        execl("/bin/sh", "sh", "-c", cmd.UTF8String, (char *)NULL);
+        _exit(127);
+    }
+    close(outPipe[1]);
+
+    static const size_t kMaxOut = 256 * 1024;
+    NSMutableData *acc = [NSMutableData data];
+    bool timedOut = false;
+    time_t deadline = time(NULL) + timeoutSec;
+    for (;;) {
+        struct pollfd pfd;
+        pfd.fd = outPipe[0];
+        pfd.events = POLLIN;
+        pfd.revents = 0;
+        int leftMs = (int)(deadline - time(NULL)) * 1000;
+        if (leftMs <= 0) { timedOut = true; break; }
+        int pr = poll(&pfd, 1, leftMs);
+        if (pr < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        if (pr == 0) { timedOut = true; break; }
+        char buf[8192];
+        ssize_t r = read(outPipe[0], buf, sizeof(buf));
+        if (r > 0) {
+            size_t take = (size_t)r;
+            if ((size_t)acc.length < kMaxOut) {
+                if (take > kMaxOut - (size_t)acc.length) take = kMaxOut - (size_t)acc.length;
+                [acc appendBytes:buf length:take];
+            }
+        } else if (r == 0) {
+            break;
+        } else if (errno != EINTR) {
+            break;
+        }
+    }
+    close(outPipe[0]);
+
+    int status = 0;
+    if (timedOut) kill(pid, SIGKILL);
+    bool exited = false;
+    for (int i = 0; i < 30 && !exited; i++) {
+        pid_t w = waitpid(pid, &status, WNOHANG);
+        if (w == pid) { exited = true; break; }
+        if (w < 0) break;
+        usleep(100000);
+    }
+    if (!exited) {
+        kill(pid, SIGKILL);
+        waitpid(pid, &status, 0);
+    }
+
+    out[@"ok"] = @YES;
+    out[@"timed_out"] = @(timedOut);
+    out[@"exit_status"] = @((!timedOut && WIFEXITED(status)) ? WEXITSTATUS(status) : -1);
+    out[@"signal"] = @((!timedOut && WIFSIGNALED(status)) ? WTERMSIG(status) : (timedOut ? SIGKILL : 0));
+    NSString *text = [[NSString alloc] initWithData:acc encoding:NSUTF8StringEncoding];
+    if (!text) text = [[NSString alloc] initWithData:acc encoding:NSISOLatin1StringEncoding];
+    out[@"stdout"] = text ?: @"";
+    return out;
+}
+
+// Reboot. Only mode=normal works from iPadOS userspace (reboot(2) as root).
+// Fastboot entry stays UEFI-side (CDC console @@TB375FC_FASTBOOT@@ or menu keys).
+static NSDictionary *agent_reboot_payload(NSString *mode) {
+    if (![mode.lowercaseString isEqualToString:@"normal"]) {
+        return @{@"ok": @NO,
+                 @"error": @"only mode=normal supported from iPadOS userspace; fastboot needs UEFI-side path"};
+    }
+    sync();
+    (void)reboot(RB_AUTOBOOT);
+    const char *cands[] = {"/usr/sbin/reboot", "/usr/bin/reboot", "/sbin/reboot"};
+    for (size_t i = 0; i < sizeof(cands) / sizeof(cands[0]); i++) {
+        if (access(cands[i], X_OK) == 0) {
+            system(cands[i]);
+            break;
+        }
+    }
+    return @{@"ok": @NO, @"error": @"reboot(2) rejected by kernel; no fallback reboot binary worked"};
+}
+
 static void handle_http_client(int clientFd) {
     @autoreleasepool {
         struct timeval tv;
-        tv.tv_sec = 15;
+        tv.tv_sec = 130;
         tv.tv_usec = 0;
         setsockopt(clientFd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
         setsockopt(clientFd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
@@ -1503,9 +1761,12 @@ static void handle_http_client(int clientFd) {
         NSString *rawTarget = reqParts[1];
         NSRange qRange = [rawTarget rangeOfString:@"?"];
         NSString *path = (qRange.location != NSNotFound) ? [rawTarget substringToIndex:qRange.location] : rawTarget;
+        NSString *queryStr = (qRange.location != NSNotFound && (NSUInteger)qRange.location + 1 <= rawTarget.length)
+                                 ? [rawTarget substringFromIndex:(NSUInteger)qRange.location + 1] : @"";
 
         long long contentLength = 0;
         bool expectContinue = false;
+        NSString *agentGivenToken = @"";
         for (NSUInteger i = 1; i < lines.count; i++) {
             NSString *line = lines[i];
             if (line.length == 0) break;
@@ -1517,6 +1778,8 @@ static void handle_http_client(int clientFd) {
                 contentLength = atoll(val.UTF8String);
             } else if ([key isEqualToString:@"expect"] && [val.lowercaseString containsString:@"100-continue"]) {
                 expectContinue = true;
+            } else if ([key isEqualToString:@"x-agent-token"]) {
+                agentGivenToken = val;
             }
         }
 
@@ -1679,60 +1942,216 @@ static void handle_http_client(int clientFd) {
             return;
         }
 
+
+        // ===== WiFi Agent routes (listener on 0.0.0.0:8767; token via X-Agent-Token header or ?token=) =====
+        NSString *agentTokenGiven = agentGivenToken;
+        if (agentTokenGiven.length == 0 && queryStr.length > 0) {
+            for (NSString *kv in [queryStr componentsSeparatedByString:@"&"]) {
+                if ([kv hasPrefix:@"token="]) {
+                    agentTokenGiven = [kv substringFromIndex:6];
+                    break;
+                }
+            }
+        }
+
+        if ([path isEqualToString:@"/agent/health"]) {
+            if (![method isEqualToString:@"GET"] && ![method isEqualToString:@"HEAD"]) {
+                send_json_response(clientFd, 405, "Method Not Allowed", @{@"ok": @NO, @"error": @"Use GET /agent/health"});
+            } else {
+                send_json_response(clientFd, 200, "OK", @{
+                    @"ok": @YES,
+                    @"service": @"tb375fc-agent",
+                    @"version": [NSString stringWithUTF8String:kDaemonVersion],
+                    @"port": @(kAgentPort),
+                });
+            }
+            close(clientFd);
+            return;
+        }
+
+        if ([path isEqualToString:@"/agent/info"]) {
+            if (![method isEqualToString:@"GET"]) {
+                send_json_response(clientFd, 405, "Method Not Allowed", @{@"ok": @NO, @"error": @"Use GET /agent/info"});
+            } else if (!agent_token_ok(agentTokenGiven)) {
+                send_json_response(clientFd, 401, "Unauthorized", @{@"ok": @NO, @"error": @"missing or invalid X-Agent-Token"});
+            } else {
+                send_json_response(clientFd, 200, "OK", agent_info_payload());
+            }
+            close(clientFd);
+            return;
+        }
+
+        if ([path isEqualToString:@"/agent/syslog"]) {
+            if (![method isEqualToString:@"GET"]) {
+                send_json_response(clientFd, 405, "Method Not Allowed", @{@"ok": @NO, @"error": @"Use GET /agent/syslog?lines=N"});
+            } else if (!agent_token_ok(agentTokenGiven)) {
+                send_json_response(clientFd, 401, "Unauthorized", @{@"ok": @NO, @"error": @"missing or invalid X-Agent-Token"});
+            } else {
+                NSUInteger want = 200;
+                if (queryStr.length > 0) {
+                    for (NSString *kv in [queryStr componentsSeparatedByString:@"&"]) {
+                        if ([kv hasPrefix:@"lines="]) want = (NSUInteger)[[kv substringFromIndex:6] integerValue];
+                    }
+                }
+                send_json_response(clientFd, 200, "OK", agent_syslog_payload(want));
+            }
+            close(clientFd);
+            return;
+        }
+
+        if ([path isEqualToString:@"/agent/exec"] || [path isEqualToString:@"/agent/reboot"]) {
+            if (![method isEqualToString:@"POST"]) {
+                send_json_response(clientFd, 405, "Method Not Allowed",
+                                   @{@"ok": @NO, @"error": [NSString stringWithFormat:@"Use POST %@ with JSON body", path]});
+                close(clientFd);
+                return;
+            }
+            if (!agent_token_ok(agentTokenGiven)) {
+                send_json_response(clientFd, 401, "Unauthorized", @{@"ok": @NO, @"error": @"missing or invalid X-Agent-Token"});
+                close(clientFd);
+                return;
+            }
+
+            NSMutableData *agentBody = [NSMutableData dataWithCapacity:(NSUInteger)contentLength];
+            if (raw.length > (NSUInteger)hdrEnd) {
+                NSUInteger avail = raw.length - (NSUInteger)hdrEnd;
+                NSUInteger take = (contentLength > 0) ? MIN(avail, (NSUInteger)contentLength) : avail;
+                [agentBody appendBytes:((const uint8_t *)raw.bytes + hdrEnd) length:take];
+            }
+            while ((long long)agentBody.length < contentLength) {
+                size_t rem = (size_t)(contentLength - (long long)agentBody.length);
+                ssize_t r = recv(clientFd, buf, MIN(sizeof(buf), rem), 0);
+                if (r > 0) {
+                    [agentBody appendBytes:buf length:(NSUInteger)r];
+                } else if (r < 0 && errno == EINTR) {
+                    continue;
+                } else {
+                    break;
+                }
+            }
+            id agentParsed = [NSJSONSerialization JSONObjectWithData:agentBody options:0 error:nil];
+            if (![agentParsed isKindOfClass:[NSDictionary class]]) {
+                send_json_response(clientFd, 400, "Bad Request", @{@"ok": @NO, @"error": @"Invalid JSON body"});
+                close(clientFd);
+                return;
+            }
+            NSDictionary *agentReq = (NSDictionary *)agentParsed;
+
+            if ([path isEqualToString:@"/agent/exec"]) {
+                NSString *cmd = json_string_field(agentReq, @"cmd");
+                int tmo = 20;
+                id tmoVal = agentReq[@"timeout"];
+                if ([tmoVal respondsToSelector:@selector(intValue)]) tmo = [tmoVal intValue];
+                log_line("AGENT8767 exec (%ds): %s", tmo, cmd.UTF8String);
+                send_json_response(clientFd, 200, "OK", agent_exec_payload(cmd, tmo));
+            } else {
+                NSString *mode = json_string_field(agentReq, @"mode");
+                if (mode.length == 0) mode = @"normal";
+                log_line("AGENT8767 reboot mode=%s", mode.UTF8String);
+                send_json_response(clientFd, 200, "OK", agent_reboot_payload(mode));
+            }
+            close(clientFd);
+            return;
+        }
+
         send_json_response(clientFd, 404, "Not Found", @{@"ok": @NO, @"error": @"Unknown endpoint"});
+
         close(clientFd);
     }
 }
 
-static int run_http_server_loop(int listenPort) {
-    int srvFd = -1;
+static int bind_listen(int port, uint32_t addrNet, const char *tag) {
     for (int attempt = 1; attempt <= 5; attempt++) {
-        srvFd = socket(AF_INET, SOCK_STREAM, 0);
-        if (srvFd < 0) {
-            log_line("HTTP8766 socket() failed errno=%d", errno);
+        int fd = socket(AF_INET, SOCK_STREAM, 0);
+        if (fd < 0) {
+            log_line("%s socket() failed errno=%d", tag, errno);
             sleep(1);
             continue;
         }
         int reuse = 1;
-        setsockopt(srvFd, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse));
+        setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse));
 
         struct sockaddr_in sa;
         memset(&sa, 0, sizeof(sa));
         sa.sin_family = AF_INET;
-        sa.sin_port = htons((uint16_t)listenPort);
-        sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        sa.sin_port = htons((uint16_t)port);
+        sa.sin_addr.s_addr = addrNet;
 
-        if (bind(srvFd, (struct sockaddr *)&sa, sizeof(sa)) == 0 && listen(srvFd, 16) == 0) {
-            break;
+        if (bind(fd, (struct sockaddr *)&sa, sizeof(sa)) == 0 && listen(fd, 16) == 0) {
+            return fd;
         }
-        log_line("HTTP8766 bind/listen 127.0.0.1:%d failed (attempt %d/5, errno=%d)", listenPort, attempt, errno);
-        close(srvFd);
-        srvFd = -1;
+        log_line("%s bind/listen failed port=%d (attempt %d/5, errno=%d)", tag, port, attempt, errno);
+        close(fd);
         sleep(1);
     }
+    return -1;
+}
 
+static int run_http_server_loop(int listenPort, int agentPort) {
+    int srvFd = bind_listen(listenPort, htonl(INADDR_LOOPBACK), "HTTP8766");
     if (srvFd < 0) {
         log_line("HTTP8766 FATAL: unable to bind 127.0.0.1:%d; exiting.", listenPort);
         return 1;
     }
-
     log_line("HTTP8766 READY: listening strictly on 127.0.0.1:%d (version=%s, pid=%d, uid=%d)",
              listenPort, kDaemonVersion, (int)getpid(), (int)getuid());
 
+    int agentFd = -1;
+    if (agentPort > 0) {
+        agentFd = bind_listen(agentPort, htonl(INADDR_ANY), "AGENT8767");
+        if (agentFd >= 0) {
+            log_line("AGENT8767 READY: listening on 0.0.0.0:%d (WiFi control agent; exec/reboot require token)", agentPort);
+        } else {
+            log_line("AGENT8767 WARN: WiFi agent listener unavailable; continuing loopback-only.");
+        }
+    }
+
+    struct pollfd pfds[2];
+    bool isAgent[2] = {false, false};
+    int nListen = 0;
+    pfds[nListen].fd = srvFd;
+    pfds[nListen].events = POLLIN;
+    pfds[nListen].revents = 0;
+    isAgent[nListen] = false;
+    nListen++;
+    if (agentFd >= 0) {
+        pfds[nListen].fd = agentFd;
+        pfds[nListen].events = POLLIN;
+        pfds[nListen].revents = 0;
+        isAgent[nListen] = true;
+        nListen++;
+    }
+
     dispatch_queue_t httpClientQueue = dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0);
     for (;;) {
-        struct sockaddr_in peer;
-        socklen_t peerLen = sizeof(peer);
-        int clientFd = accept(srvFd, (struct sockaddr *)&peer, &peerLen);
-        if (clientFd < 0) {
+        int rc = poll(pfds, (nfds_t)nListen, -1);
+        if (rc < 0) {
             if (errno == EINTR) continue;
-            log_line("HTTP8766 accept() error errno=%d", errno);
+            log_line("HTTP8766 poll() error errno=%d", errno);
             usleep(100000);
             continue;
         }
-        dispatch_async(httpClientQueue, ^{
-            handle_http_client(clientFd);
-        });
+        for (int i = 0; i < nListen; i++) {
+            if (!(pfds[i].revents & POLLIN)) continue;
+            struct sockaddr_in peer;
+            socklen_t peerLen = sizeof(peer);
+            int clientFd = accept(pfds[i].fd, (struct sockaddr *)&peer, &peerLen);
+            if (clientFd < 0) {
+                if (errno == EINTR) continue;
+                log_line("HTTP8766 accept() error errno=%d", errno);
+                usleep(100000);
+                continue;
+            }
+            if (isAgent[i]) {
+                uint32_t ip = ntohl(peer.sin_addr.s_addr);
+                log_line("AGENT8767 conn from %u.%u.%u.%u:%u fd=%d",
+                         (ip >> 24) & 0xff, (ip >> 16) & 0xff, (ip >> 8) & 0xff, ip & 0xff,
+                         ntohs(peer.sin_port), clientFd);
+            }
+            dispatch_async(httpClientQueue, ^{
+                handle_http_client(clientFd);
+            });
+        }
     }
     return 0;
 }
@@ -2177,11 +2596,17 @@ int main(int argc, char **argv) {
 
         const char *lockPath = kHttpLockPath;
         int listenPort = kHttpDaemonPort;
+        int agentPort = kAgentPort;
 #ifdef TB375FC_HOST_TEST
         const char *envLock = getenv("TB375FC_TEST_LOCK");
         if (envLock && envLock[0]) lockPath = envLock;
         const char *envPort = getenv("TB375FC_TEST_PORT");
         if (envPort && atoi(envPort) > 0) listenPort = atoi(envPort);
+        const char *envAgentPort = getenv("TB375FC_TEST_AGENT_PORT");
+        if (envAgentPort && atoi(envAgentPort) > 0) agentPort = atoi(envAgentPort);
+#else
+        const char *envAgentPort = getenv("TB375FC_AGENT_PORT");
+        if (envAgentPort && atoi(envAgentPort) > 0) agentPort = atoi(envAgentPort);
 #endif
 
 #ifndef TB375FC_HOST_TEST
@@ -2245,7 +2670,7 @@ int main(int argc, char **argv) {
         }
 #endif
 
-        // Enter zero-idle-CPU blocking accept() loop on 127.0.0.1:8766
-        return run_http_server_loop(listenPort);
+        // Enter zero-idle-CPU blocking accept() loop on 127.0.0.1:8766 (+ WiFi agent on 0.0.0.0:8767)
+        return run_http_server_loop(listenPort, agentPort);
     }
 }
