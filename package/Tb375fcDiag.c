@@ -20,6 +20,10 @@
  */
 extern uintptr_t ml_io_map(uintptr_t pa, uintptr_t size);
 extern uint64_t kvtophys(uintptr_t va);
+/* From Tb375fcUfsTransport.c (storage archive): brings up UFSHCI after LK's
+ * ufs_aio_exit() left HCE=0 (PMIC rails, PHY, HCE, link startup, fDeviceInit). */
+struct tb375fc_ufs_diag;
+extern int tb375fc_ufs_init(struct tb375fc_ufs_diag *diag);
 
 #define UFS_PA      0x112b0000u
 #define MRD_LBA     31170552u
@@ -498,6 +502,9 @@ int tb375fc_diag_vm_ready(void)
      * early virtual space before STARTUP_SUB_KMEM (osfmk/arm/io_map.c). */
     hci = ml_io_map(UFS_PA, 0x3000u);
     if (!hci) return fail(TB375FC_DIAG_NOT_READY);
+    if ((rd(HCE) & 1u) == 0u || (rd(HCS) & 3u) != 3u) {
+        (void)tb375fc_ufs_init((struct tb375fc_ufs_diag *)0);
+    }
     if (!dma_extent(list, sizeof(list), &list_pa) ||
         !dma_extent(command, sizeof(command), &command_pa) ||
         !dma_extent(bounce, sizeof(bounce), &bounce_pa)) return fail(TB375FC_DIAG_DMA);
