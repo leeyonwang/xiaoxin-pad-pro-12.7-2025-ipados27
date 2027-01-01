@@ -1698,7 +1698,8 @@ static NSDictionary *agent_reboot_payload(NSString *mode) {
     const char *cands[] = {"/usr/sbin/reboot", "/usr/bin/reboot", "/sbin/reboot"};
     for (size_t i = 0; i < sizeof(cands) / sizeof(cands[0]); i++) {
         if (access(cands[i], X_OK) == 0) {
-            system(cands[i]);
+            pid_t rp = fork();
+            if (rp == 0) { execl(cands[i], cands[i], (char *)NULL); _exit(127); }
             break;
         }
     }
