@@ -1,0 +1,92 @@
+name: M2 Apple IPSW root images (operator)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  UNIXNU_DEVICE: ${{ github.workspace }}/device
+  DEFCONFIG: bootstrap_defconfig
+
+jobs:
+  ipsw:
+    runs-on: macos-26
+    timeout-minutes: 300
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: device
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: UniXNU/UniXNU
+          ref: 5dc00d201496a1e7a72d1f5db23f041eb94ace1c
+          path: framework
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - name: Submodules
+        run: git -C framework submodule update --init --depth 1 drivers/DarwinBoot kits/VerifiedRoot
+      - name: Arrange workspace
+        run: ln -s "$GITHUB_WORKSPACE/framework" device/nativemali/UniXNU
+      - name: Prepare pinned UniXNU config
+        working-directory: framework
+        run: |
+          git apply ../device/patches/framework/prepare-xnu-source.patch
+          ./unixnu defconfig "$DEFCONFIG"
+      - name: Fetch and decrypt OS and SystemOS (24A446)
+        working-directory: device/nativemali/drivers/ipados27-nativemali/m2d-scripts
+        run: python3 fetch_24a446_roots.py --workers 8
+      - name: List and split images into chunks
+        run: |
+          S="$GITHUB_WORKSPACE/device/nativemali/drivers/ipados27-nativemali/m2d-scripts/ipsw-24A446"
+          ls -l "$S"
+          df -h "$RUNNER_TEMP"
+          mkdir -p "$RUNNER_TEMP/chunks"
+          cd "$RUNNER_TEMP/chunks"
+          split -b 1500m -d "$S/043-68950-668.dmg" OS-part-
+          split -b 1500m -d "$S/043-69086-713.dmg" SYS-part-
+          ls -l
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ipsw-os-1-${{ github.run_id }}
+          path: |
+            ${{ runner.temp }}/chunks/OS-part-00
+            ${{ runner.temp }}/chunks/OS-part-01
+            ${{ runner.temp }}/chunks/OS-part-02
+          compression-level: 0
+          retention-days: 7
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ipsw-os-2-${{ github.run_id }}
+          path: |
+            ${{ runner.temp }}/chunks/OS-part-03
+            ${{ runner.temp }}/chunks/OS-part-04
+            ${{ runner.temp }}/chunks/OS-part-05
+          compression-level: 0
+          retention-days: 7
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ipsw-os-3-${{ github.run_id }}
+          path: ${{ runner.temp }}/chunks/OS-part-06
+          compression-level: 0
+          retention-days: 7
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ipsw-sys-1-${{ github.run_id }}
+          path: |
+            ${{ runner.temp }}/chunks/SYS-part-00
+            ${{ runner.temp }}/chunks/SYS-part-01
+          compression-level: 0
+          retention-days: 7
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ipsw-sys-2-${{ github.run_id }}
+          path: |
+            ${{ runner.temp }}/chunks/SYS-part-02
+            ${{ runner.temp }}/chunks/SYS-part-03
+          compression-level: 0
+          retention-days: 7
