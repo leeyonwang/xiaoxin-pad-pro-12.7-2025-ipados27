@@ -501,13 +501,21 @@ def build_stubs_archive(s4, device: Path, tmp: Path, objdump_bin: str) -> Path:
     objs = []
     diag_c = sdir / "Tb375fcDiag.c"
     shutil.copy2(kit / "Tb375fcDiag.c", diag_c)
-    for src in (stubs_c, diag_glue_boe_c, diag_c):
+    for src in (stubs_c, diag_glue_boe_c):
         obj = sdir / (src.stem + ".o")
         compile_from_rec(
             s4, c_rec, src, obj,
             extra_flags=["-I", str(kit), "-mgeneral-regs-only", "-Wno-error"],
         )
         objs.append(obj)
+    diag_obj = sdir / "Tb375fcDiag.o"
+    compile_from_rec(
+        s4, c_rec, diag_c, diag_obj,
+        extra_flags=["-I", str(kit), "-mgeneral-regs-only", "-Wno-error",
+                     "-Dtb375fc_ufs_read_block=tb375fc_diag_ufs_read_block",
+                     "-Dtb375fc_ufs_link_hs=tb375fc_diag_ufs_link_hs"],
+    )
+    objs.append(diag_obj)
     arc = sdir / "libTb375fcStubsBoe.a"
     s4.make_archive(arc, objs)
     assert_zero_mod_init(objdump_bin, arc)
