@@ -486,16 +486,6 @@ def build_stubs_archive(s4, device: Path, tmp: Path, objdump_bin: str) -> Path:
         "void native_gpu_trace_record(uint32_t event, uint32_t pid, const uint64_t *values, uint32_t count) { (void)event; (void)pid; (void)values; (void)count; }\n"
         "uint32_t native_ufs_dpu_map(unsigned slot, const uint64_t *pages, unsigned count) { (void)slot; (void)pages; (void)count; return 0u; }\n"
         "volatile uint32_t native_ufs_dpu_state = 0u;\n"
-        "void tb375fc_diag_early_init(void) {}\n"
-        "int tb375fc_diag_vm_ready(void) { return 0; }\n"
-        "void tb375fc_diag_putc(char c) { (void)c; }\n"
-        "void tb375fc_diag_msgbuf_putc(char c) { (void)c; }\n"
-        "void tb375fc_diag_stage(const char *text) { (void)text; }\n"
-        "void tb375fc_diag_panic(const char *text) { (void)text; }\n"
-        "void tb375fc_diag_poll(void) {}\n"
-        "int tb375fc_diag_flush(void) { return 0; }\n"
-        "int tb375fc_diag_stop(void) { return 0; }\n"
-        "uint32_t tb375fc_diag_last_error(void) { return 0u; }\n"
     )
     c_rec = s4.load_compile_record("osfmk/DEVELOPMENT/startup.o.json")
     kit = device / "package"
@@ -503,13 +493,15 @@ def build_stubs_archive(s4, device: Path, tmp: Path, objdump_bin: str) -> Path:
     diag_glue_txt = (kit / "Tb375fcDiagGlue.c").read_text()
     diag_glue_txt = replace_exact(
         diag_glue_txt,
-        "if (wdt && seconds < WDT_PET_SECONDS) {",
-        "if (wdt) {",
-        "Tb375fcDiagGlue continuous TOPRGU pet",
+        "#define WDT_PET_SECONDS 240u",
+        "#define WDT_PET_SECONDS 120u",
+        "Tb375fcDiagGlue bounded TOPRGU pet 120 s",
     )
     diag_glue_boe_c.write_text(diag_glue_txt)
     objs = []
-    for src in (stubs_c, diag_glue_boe_c):
+    diag_c = sdir / "Tb375fcDiag.c"
+    shutil.copy2(kit / "Tb375fcDiag.c", diag_c)
+    for src in (stubs_c, diag_glue_boe_c, diag_c):
         obj = sdir / (src.stem + ".o")
         compile_from_rec(
             s4, c_rec, src, obj,
