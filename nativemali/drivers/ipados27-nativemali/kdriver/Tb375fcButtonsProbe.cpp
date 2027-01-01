@@ -19,6 +19,8 @@
  *   buttons-log=0/1    : log button press/release & raw register transitions (default 1)
  *   buttons-poll-ms=N  : poll interval in ms (default 15, clamped 5..100)
  *   rotation-hid=1     : publish a virtual orientation sensor; hold both volume keys to rotate
+ *   buttons-power-hold : v20k Power hold >=450ms synthesizes a Power+VolUp chord held >=1700ms
+ *                        so iPadOS opens Slide to Power Off (j716f power-hold port); 0 disables
  */
 #include <IOKit/IOLib.h>
 #include <IOKit/IOMemoryDescriptor.h>
@@ -108,6 +110,7 @@ extern "C" void tb375fc_buttons_request_pwrkey(void) {
 static uint32_t gRotationEnabled = 1u; /* v20i: default ON (Vol+ + Vol- 650ms rotates; override rotation-hid=0) */
 static volatile uint32_t gDesiredOrient = 3u; /* 3=LandscapeLeft, 1=Portrait */
 static volatile uint32_t gOrientSeq = 0u;
+static uint32_t gPowerHoldEnabled = 1u; /* v20k: Power hold >=450ms -> synthetic Power+VolUp chord >=1700ms (Slide to Power Off); override buttons-power-hold=0 */
 extern "C" uint32_t tb375fc_get_orient_state(void) {
     uint32_t seq = __atomic_load_n(&gOrientSeq, __ATOMIC_ACQUIRE);
     uint32_t ori = __atomic_load_n(&gDesiredOrient, __ATOMIC_ACQUIRE);
@@ -363,6 +366,15 @@ static void buttonsWorkerThread(void *, wait_result_t) {
     uint32_t chord_ticks = 0u;
     const uint8_t volume_mask = BTN_MASK_VOLUP | BTN_MASK_VOLDOWN;
     const uint32_t chord_hold_ticks = (650u + gButtonsPollMs - 1u) / gButtonsPollMs;
+    /* v20k shutdown chord (ported from j716f J716fButtonsCore.h power-hold): iPadOS
+     * (home-button-type=2) only opens Slide to Power Off when Power+VolumeUp are held
+     * together >=1700 ms; a lone Power hold would invoke (disabled) Siri instead. */
+    const uint32_t pwr_hold_ticks_total = (450u + gButtonsPollMs - 1u) / gButtonsPollMs;
+    const uint32_t pwr_chord_min_ticks = (1700u + gButtonsPollMs - 1u) / gButtonsPollMs;
+    uint32_t pwr_hold_ticks = 0u;
+    uint32_t pwr_chord_ticks = 0u;
+    bool pwr_chord_active = false;
+    bool pwr_chord_done = false;
     uint32_t tree_ticks = 0;
     uint32_t tree_check_interval = (2000u / gButtonsPollMs);
     if (tree_check_interval == 0u) tree_check_interval = 1u;
@@ -495,6 +507,34 @@ static void buttonsWorkerThread(void *, wait_result_t) {
             }
         }
 
+        /* v20k shutdown chord synthesis (j716f power-hold port): see pwr_hold_ticks_total. */
+        if (gPowerHoldEnabled) {
+            const bool phys_power = (button_mask & BTN_MASK_POWER) != 0u;
+            const bool phys_vol = (button_mask & volume_mask) != 0u;
+            if (pwr_chord_active) {
+                pwr_chord_ticks++;
+                button_mask = (uint8_t)(BTN_MASK_POWER | BTN_MASK_VOLUP);
+                if (!phys_power && pwr_chord_ticks >= pwr_chord_min_ticks) {
+                    /* Physical released after minimum chord hold: drop the chord. */
+                    pwr_chord_active = false;
+                    pwr_chord_done = true;
+                    pwr_hold_ticks = 0u;
+                    button_mask = 0u;
+                }
+            } else if (phys_power && !phys_vol && !pwr_chord_done) {
+                pwr_hold_ticks++;
+                if (pwr_hold_ticks >= pwr_hold_ticks_total) {
+                    IOLog("Tb375fcButtons: PWRKEY hold >=450ms -> synthetic Power+VolUp chord (>=1700ms)\n");
+                    pwr_chord_active = true;
+                    pwr_chord_ticks = 0u;
+                    button_mask = (uint8_t)(BTN_MASK_POWER | BTN_MASK_VOLUP);
+                }
+            } else if (!phys_power) {
+                pwr_hold_ticks = 0u;
+                pwr_chord_done = false;
+            }
+        }
+
         if (button_mask != prev_mask) {
             uint8_t old_mask = prev_mask;
             prev_mask = button_mask;
@@ -534,6 +574,7 @@ extern "C" void tb375fc_buttons_probe(void) {
     }
     (void)PE_parse_boot_argn("buttons-log", &gButtonsLog, sizeof(gButtonsLog));
     (void)PE_parse_boot_argn("rotation-hid", &gRotationEnabled, sizeof(gRotationEnabled));
+    (void)PE_parse_boot_argn("buttons-power-hold", &gPowerHoldEnabled, sizeof(gPowerHoldEnabled));
     uint32_t poll_ms = 15u;
     if (PE_parse_boot_argn("buttons-poll-ms", &poll_ms, sizeof(poll_ms))) {
         if (poll_ms < 5u) poll_ms = 5u;
