@@ -130,7 +130,7 @@ tb375fc_glue_stage(const char *s)
 			unsigned c = (unsigned)(e < 0 ? -e : e);
 			uint32_t le = tb375fc_diag_last_error();
 			if (c == 0u && le != 0u && le <= 9u) c = le;
-			if (c > 9u) c = 9u;
+			if (c > 60u) c = 60u;
 			pet_limit = WDT_PET_SECONDS + 15u * c;
 		}
 	}

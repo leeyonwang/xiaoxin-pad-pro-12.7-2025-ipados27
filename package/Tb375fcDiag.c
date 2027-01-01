@@ -207,10 +207,20 @@ static int transfer_block(uint32_t lba, uint64_t deadline, int read)
     if (ticks() >= deadline) return fail(TB375FC_DIAG_TIMEOUT);
     absorb_uic_error();
     uint32_t lo = rd(BA), hi = rd(BAU), old_is = rd(IS), cnr = rd(CNR);
-    if (rd(HCE) != 1 || (rd(HCS) & 3u) != 3u || rd(RSR) != 1 ||
-        rd(DBR) || rd(TMDBR) || rd(AHIT) || rd(IE) || (old_is & FATAL)) {
-        __atomic_store_n(&enabled, 0u, __ATOMIC_RELEASE);
-        return fail(TB375FC_DIAG_STATE);
+    {
+        uint32_t sti = 0;
+        if (rd(HCE) != 1) sti = 1;
+        else if ((rd(HCS) & 3u) != 3u) sti = 2;
+        else if (rd(RSR) != 1) sti = 3;
+        else if (rd(DBR)) sti = 4;
+        else if (rd(TMDBR)) sti = 5;
+        else if (rd(AHIT)) sti = 6;
+        else if (rd(IE)) sti = 7;
+        else if (old_is & FATAL) sti = 8;
+        if (sti) {
+            __atomic_store_n(&enabled, 0u, __ATOMIC_RELEASE);
+            return fail(10u + sti);
+        }
     }
     zero(list, sizeof(list)); zero(command, sizeof(command));
     command[0] = 1; command[1] = read ? 0x40 : 0x20; command[2] = LUN;
