@@ -28,7 +28,14 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/file.h>
+#if __has_include(<sys/reboot.h>)
 #include <sys/reboot.h>
+#else
+extern "C" int reboot(int);
+#ifndef RB_AUTOBOOT
+#define RB_AUTOBOOT 0x01234567
+#endif
+#endif
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/sysctl.h>
