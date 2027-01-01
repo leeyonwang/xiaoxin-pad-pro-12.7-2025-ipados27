@@ -24,6 +24,14 @@ extern uint64_t kvtophys(uintptr_t va);
  * ufs_aio_exit() left HCE=0 (PMIC rails, PHY, HCE, link startup, fDeviceInit). */
 struct tb375fc_ufs_diag;
 extern int tb375fc_ufs_init(struct tb375fc_ufs_diag *diag);
+/* The bootstrap base kernel links Tb375fcDiag.c without the storage transport archive (which
+ * only joins in the v20at link). Keep that link resolvable with a weak default; the strong
+ * definition from Tb375fcUfsTransport.c overrides it in the final kernel. */
+__attribute__((weak)) int tb375fc_ufs_init(struct tb375fc_ufs_diag *diag)
+{
+    (void)diag;
+    return -1;
+}
 
 #define UFS_PA      0x112b0000u
 #define MRD_LBA     31170552u
