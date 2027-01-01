@@ -58,6 +58,7 @@ void tb375fc_glue_syscall(int, const char *, unsigned, int, int, const uint64_t 
 #define PANIC_TAIL 16384u
 
 static uint32_t vm_done, thread_started, panic_calls;
+static unsigned pet_limit = WDT_PET_SECONDS;
 
 static bool
 same(const char *a, const char *b)
@@ -124,6 +125,13 @@ tb375fc_glue_stage(const char *s)
 			put_str("[tbdiag] vm_ready error ");
 			put_dec(e);
 			tb375fc_diag_putc('\n');
+		}
+		{
+			unsigned c = (unsigned)(e < 0 ? -e : e);
+			uint32_t le = tb375fc_diag_last_error();
+			if (c == 0u && le != 0u && le <= 9u) c = le;
+			if (c > 9u) c = 9u;
+			pet_limit = WDT_PET_SECONDS + 15u * c;
 		}
 	}
 }
@@ -396,10 +404,10 @@ static void
 poll_thread(__unused void *param, __unused wait_result_t wr)
 {
 	for (unsigned seconds = 0;; seconds++) {
-		if (wdt && seconds < WDT_PET_SECONDS) {
+		if (wdt && seconds < pet_limit) {
 			*(volatile uint32_t *)(wdt + WDT_RESTART) = WDT_RESTART_KEY;
 			__asm__ volatile ("dsb sy" ::: "memory");
-		} else if (wdt && seconds == WDT_PET_SECONDS) {
+		} else if (wdt && seconds == pet_limit) {
 			tb375fc_diag_stage("tbdiag watchdog no longer petted");
 		}
 		if (seconds && seconds % 30 == 0) {
