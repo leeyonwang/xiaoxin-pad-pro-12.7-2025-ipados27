@@ -16,3 +16,4 @@ tb375fc-msgbuf-tap.patch
 tb375fc-user-trace.patch
 # Owner-root remains a real crypto/device decision, never an Apple-auth bypass.
 tb375fc-root-binding.patch
+window-memory-excluded-ranges.patch
