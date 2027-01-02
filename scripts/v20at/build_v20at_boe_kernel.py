@@ -2989,6 +2989,29 @@ def build_xnu_overrides(
     )
     save_and_compile("bsd/kern/kern_shutdown.c", "bsd/DEVELOPMENT/kern_shutdown.o.json", kshut_txt)
 
+    # 11c. kern_xxx.c: let the uid-501 fallback agent request fastboot-once. The kernel
+    # performs the privileged work itself (tb375fc_ufs_bcb_write + reset), so the 0x00010000
+    # howto bit bypasses suser() on this DEVELOPMENT kernel; everything else keeps the check.
+    xxx_txt = (xnu_work / "bsd/kern/kern_xxx.c").read_text()
+    xxx_txt = replace_exact(
+        xxx_txt,
+        "\t\tif (uap->opt & RB_PANIC) {\n"
+        "\t\t\t/* clear 'error' to allow non-root users to call panic on dev/debug kernels */\n"
+        "\t\t\terror = 0;\n"
+        "\t\t} else {\n"
+        "\t\t\treturn error;\n"
+        "\t\t}\n",
+        "\t\tif ((uap->opt & RB_PANIC) || (uap->opt & 0x00010000)) {\n"
+        "\t\t\tstatic const char tb375fc_bypass_note[] __attribute__((used)) = \"tb375fc-fastboot-bypass\";\n"
+        "\t\t\t(void)tb375fc_bypass_note;\n"
+        "\t\t\terror = 0;\n"
+        "\t\t} else {\n"
+        "\t\t\treturn error;\n"
+        "\t\t}\n",
+        "kern_xxx.c fastboot-once privilege bypass",
+    )
+    save_and_compile("bsd/kern/kern_xxx.c", "bsd/DEVELOPMENT/kern_xxx.o.json", xxx_txt)
+
     # 12. kern_event.c (KEV_IEEE80211_CLASS MCLBYTES m_getcl)
     kev_txt = (xnu_work / "bsd/kern/kern_event.c").read_text()
     kev_txt = replace_exact(
