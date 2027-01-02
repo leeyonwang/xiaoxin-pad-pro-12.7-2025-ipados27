@@ -1498,6 +1498,7 @@ static NSDictionary *agent_info_payload(void) {
     out[@"version"] = [NSString stringWithUTF8String:kDaemonVersion];
     out[@"pid"] = @((int)getpid());
     out[@"uid"] = @((int)getuid());
+    out[@"euid"] = @((int)geteuid());
     out[@"hw_memsize"] = @(agent_sysctl_u64("hw.memsize"));
     out[@"hw_physmem"] = @(agent_sysctl_u64("hw.physmem"));
     out[@"hw_model"] = agent_sysctl_string("hw.model");
@@ -1923,24 +1924,36 @@ static NSDictionary *agent_run_payload(NSArray<NSString *> *argvIn, NSString *cm
     return out;
 }
 
-// Reboot. Only mode=normal works from iPadOS userspace (reboot(2) as root).
-// Fastboot entry stays UEFI-side (CDC console @@TB375FC_FASTBOOT@@ or menu keys).
+// Reboot (root). mode=normal -> reboot(2) RB_AUTOBOOT. mode=fastboot -> reboot(2) with
+// TB375FC_HOWTO_FASTBOOT_ONCE (0x00010000): the kernel writes the Android/MTK BCB
+// ("bootonce-bootloader") into misc (LUN2 LBA 8, 4 KiB) with FUA, then continues the
+// reset; LK reads BCB once and enters fastboot. The HTTP reply is sent before the reset.
+#define TB375FC_HOWTO_FASTBOOT_ONCE 0x00010000
 static NSDictionary *agent_reboot_payload(NSString *mode) {
-    if (![mode.lowercaseString isEqualToString:@"normal"]) {
-        return @{@"ok": @NO,
-                 @"error": @"only mode=normal supported from iPadOS userspace; fastboot needs UEFI-side path"};
+    NSString *m = mode.lowercaseString;
+    int howto;
+    if (m.length == 0 || [m isEqualToString:@"normal"]) {
+        howto = RB_AUTOBOOT;
+    } else if ([m isEqualToString:@"fastboot"]) {
+        howto = RB_AUTOBOOT | TB375FC_HOWTO_FASTBOOT_ONCE;
+    } else {
+        return @{@"ok": @NO, @"mode": mode ?: @"", @"error": @"mode must be normal or fastboot"};
     }
+    if (geteuid() != 0) {
+        return @{@"ok": @NO, @"mode": m, @"error": @"reboot requires root; daemon is not running as euid 0"};
+    }
+    return @{@"ok": @YES, @"mode": m, @"_howto": @(howto), @"scheduled": @YES};
+}
+
+static void agent_schedule_reboot(NSDictionary *payload) {
+    id hv = payload[@"_howto"];
+    if (![hv isKindOfClass:[NSNumber class]]) return;
+    int howto = [hv intValue];
+    usleep(300000);
     sync();
-    (void)reboot(RB_AUTOBOOT);
-    const char *cands[] = {"/usr/sbin/reboot", "/usr/bin/reboot", "/sbin/reboot"};
-    for (size_t i = 0; i < sizeof(cands) / sizeof(cands[0]); i++) {
-        if (access(cands[i], X_OK) == 0) {
-            pid_t rp = fork();
-            if (rp == 0) { execl(cands[i], cands[i], (char *)NULL); _exit(127); }
-            break;
-        }
-    }
-    return @{@"ok": @NO, @"error": @"reboot(2) rejected by kernel; no fallback reboot binary worked"};
+    log_line("AGENT8767 reboot: calling reboot(0x%x)", howto);
+    (void)reboot(howto);
+    log_line("AGENT8767 reboot: reboot(2) returned errno=%d", errno);
 }
 
 static void handle_http_client(int clientFd) {
@@ -2297,6 +2310,26 @@ static void handle_http_client(int clientFd) {
             return;
         }
 
+        if ([path isEqualToString:@"/agent/reboot"] && ([method isEqualToString:@"GET"] || [method isEqualToString:@"HEAD"])) {
+            if (!agent_token_ok(agentTokenGiven)) {
+                send_json_response(clientFd, 401, "Unauthorized", @{@"ok": @NO, @"error": @"missing or invalid X-Agent-Token"});
+                close(clientFd);
+                return;
+            }
+            NSString *mode = @"normal";
+            if (queryStr.length > 0) {
+                for (NSString *kv in [queryStr componentsSeparatedByString:@"&"]) {
+                    if ([kv hasPrefix:@"mode="]) mode = agent_url_decode([kv substringFromIndex:5]);
+                }
+            }
+            log_line("AGENT8767 reboot(GET) mode=%s", mode.UTF8String);
+            NSDictionary *rbResp = agent_reboot_payload(mode);
+            send_json_response(clientFd, 200, "OK", rbResp);
+            close(clientFd);
+            agent_schedule_reboot(rbResp);
+            return;
+        }
+
         if ([path isEqualToString:@"/agent/exec"] || [path isEqualToString:@"/agent/reboot"]) {
             if (![method isEqualToString:@"POST"]) {
                 send_json_response(clientFd, 405, "Method Not Allowed",
@@ -2353,7 +2386,11 @@ static void handle_http_client(int clientFd) {
                 NSString *mode = json_string_field(agentReq, @"mode");
                 if (mode.length == 0) mode = @"normal";
                 log_line("AGENT8767 reboot mode=%s", mode.UTF8String);
-                send_json_response(clientFd, 200, "OK", agent_reboot_payload(mode));
+                NSDictionary *rbResp = agent_reboot_payload(mode);
+                send_json_response(clientFd, 200, "OK", rbResp);
+                close(clientFd);
+                agent_schedule_reboot(rbResp);
+                return;
             }
             close(clientFd);
             return;

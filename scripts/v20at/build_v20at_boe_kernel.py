@@ -999,6 +999,12 @@ static uint64_t directDiskIO(const Seed &seed, persist::Overlay &ov, Store &stor
     )
     ut_c = replace_exact(
         ut_c,
+        "    if (!__atomic_load_n(&write_win_locked, __ATOMIC_ACQUIRE)) return 0;\n    if (lun != write_win_lun || !count || count > active_max_blocks) return 0;",
+        "    if (lun == LUN && lba == 8u && count == 1u) return 1;\n    if (!__atomic_load_n(&write_win_locked, __ATOMIC_ACQUIRE)) return 0;\n    if (lun != write_win_lun || !count || count > active_max_blocks) return 0;",
+        "UfsTransport BCB misc block allowance",
+    )
+    ut_c = replace_exact(
+        ut_c,
         "static void zero(void *p, size_t n)\n{\n    uint8_t *b = (uint8_t *)p;\n    while (n--) *b++ = 0;\n}",
         "static void zero(void *p, size_t n)\n{\n    __builtin_memset(p, 0, n);\n}",
         "UfsTransport zero memset",
@@ -1092,6 +1098,31 @@ static uint64_t directDiskIO(const Seed &seed, persist::Overlay &ov, Store &stor
         "    active_bounce = (uint8_t *)va;\n    active_bounce_pa = pa;\n    active_max_blocks = max_blocks;\n"
         "    unlock(&io_lock);\n    return active_max_blocks;\n}",
         "UfsTransport upgrade_bounce impl",
+    )
+    ut_c += (
+        "\n/* TB375FC: write the bootloader_message.command of misc (LUN2 LBA 8, 4 KiB block) in place. */\n"
+        "int tb375fc_ufs_bcb_write(const char *cmd)\n{\n"
+        "    if (!cmd || !cmd[0]) return -(int)TB375FC_UFS_POLICY;\n"
+        "    size_t n = 0;\n"
+        "    while (cmd[n] != 0) {\n"
+        "        if (n >= 31u) return -(int)TB375FC_UFS_POLICY;\n"
+        "        char c = cmd[n];\n"
+        "        if (!((c >= 0x61 && c <= 0x7a) || (c >= 0x41 && c <= 0x5a) || (c >= 0x30 && c <= 0x39) || c == 0x2d) || c == 0x5f) return -(int)TB375FC_UFS_POLICY;\n"
+        "        ++n;\n"
+        "    }\n"
+        "    if (!__atomic_load_n(&enabled, __ATOMIC_ACQUIRE)) return -(int)error_code;\n"
+        "    if (!try_lock(&io_lock)) return -(int)TB375FC_UFS_BUSY;\n"
+        "    int result = transfer_read_blocks(LUN, 8u, 1u, ticks() + frequency * 2ULL);\n"
+        "    if (!result) {\n"
+        "        unsigned i;\n"
+        "        for (i = 0; i < 32u; i++) active_bounce[i] = 0;\n"
+        "        for (i = 0; i < (unsigned)n; i++) active_bounce[i] = (uint8_t)cmd[i];\n"
+        "        result = transfer_write_blocks(LUN, 8u, 1u, 1, ticks() + frequency * 2ULL);\n"
+        "        if (!result) (void)transfer_sync_cache(LUN, ticks() + frequency * 2ULL);\n"
+        "    }\n"
+        "    unlock(&io_lock);\n"
+        "    return result;\n"
+        "}\n"
     )
     ut_src = sdir / "Tb375fcUfsTransport.c"
     ut_src.write_text(ut_c)
@@ -2938,6 +2969,23 @@ def build_xnu_overrides(
         '\t\t    howto, cp ? cp->p_comm : "kernel", cp ? proc_getpid(cp) : 0, message ? message : "(null)");\n'
         "\t}\n",
         "kern_shutdown.c REBOOT-AUDIT log",
+    )
+    kshut_txt = replace_exact(
+        kshut_txt,
+        "int\nreboot_kernel(int howto, char *message)\n{\n",
+        "extern int tb375fc_ufs_bcb_write(const char *cmd);\n\nint\nreboot_kernel(int howto, char *message)\n{\n",
+        "kern_shutdown.c bcb extern",
+    )
+    kshut_txt = replace_exact(
+        kshut_txt,
+        '\t\t    howto, cp ? cp->p_comm : "kernel", cp ? proc_getpid(cp) : 0, message ? message : "(null)");\n\t}\n',
+        '\t\t    howto, cp ? cp->p_comm : "kernel", cp ? proc_getpid(cp) : 0, message ? message : "(null)");\n\t}\n'
+        "\tif ((howto & 0x00010000) != 0) {\n"
+        '\t\tint bcb_rc = tb375fc_ufs_bcb_write("bootonce-bootloader");\n'
+        '\t\tprintf("[REBOOT-AUDIT] fastboot-once BCB rc=%d\\n", bcb_rc);\n'
+        "\t\thowto &= ~0x00010000;\n"
+        "\t}\n",
+        "kern_shutdown.c fastboot-once BCB",
     )
     save_and_compile("bsd/kern/kern_shutdown.c", "bsd/DEVELOPMENT/kern_shutdown.o.json", kshut_txt)
 

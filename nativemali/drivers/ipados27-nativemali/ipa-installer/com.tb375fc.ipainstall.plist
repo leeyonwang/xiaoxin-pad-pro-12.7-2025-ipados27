@@ -13,7 +13,13 @@
 	<key>RunAtLoad</key>
 	<true/>
 	<key>KeepAlive</key>
-	<false/>
+	<true/>
+	<key>ThrottleInterval</key>
+	<integer>10</integer>
+	<key>StandardOutPath</key>
+	<string>/private/var/ngpu/agent.log</string>
+	<key>StandardErrorPath</key>
+	<string>/private/var/ngpu/agent.log</string>
 	<key>POSIXSpawnType</key>
 	<string>Adaptive</string>
 </dict>
