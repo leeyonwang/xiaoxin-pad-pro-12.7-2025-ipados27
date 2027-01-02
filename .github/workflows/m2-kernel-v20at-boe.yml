@@ -2,6 +2,9 @@ name: M2 v20at BOE iPadOS 27 Kernel
 
 on:
   workflow_dispatch:
+  push:
+    paths:
+      - "ci-trigger/**"
 
 permissions:
   contents: read
