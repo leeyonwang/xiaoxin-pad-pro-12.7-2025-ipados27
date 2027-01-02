@@ -6,7 +6,7 @@
 	<string>com.tb375fc.ipainstall</string>
 	<key>ProgramArguments</key>
 	<array>
-		<string>/private/var/ngpu/bin/tb375fc-ipa-install</string>
+		<string>/System/Cryptexes/App/usr/libexec/tb375fc-agent</string>
 	</array>
 	<key>UserName</key>
 	<string>root</string>

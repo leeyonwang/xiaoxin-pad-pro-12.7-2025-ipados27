@@ -2928,6 +2928,13 @@ int main(int argc, char **argv) {
     }
 
     signal(SIGPIPE, SIG_IGN);
+    /* v5b: when launched through the system webinspectord job we run as the Cryptex job user
+     * (uid 501). Give the root LaunchDaemon (com.tb375fc.ipainstall -> tb375fc-agent) 5 s to
+     * take the single-instance lock and bind 0.0.0.0:8767 first; if it did not load, this
+     * uid-501 copy still comes up as a read-only fallback control channel. */
+    if (argc > 0 && argv[0] && strstr(argv[0], "webinspectord") != NULL && geteuid() != 0) {
+        sleep(5);
+    }
 
     @autoreleasepool {
         // Hold an os_transaction so launchd does not jetsam-kill the resident daemon
