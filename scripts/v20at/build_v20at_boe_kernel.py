@@ -3658,6 +3658,26 @@ out:
         "\tif (!error) tb375fc_write_disabled_plist(p, scratch);",
         "kern_exec.c invoke tb375fc_write_disabled_plist",
     )
+    kexec_txt = replace_exact(
+        kexec_txt,
+        "\tif (!error) tb375fc_write_disabled_plist(p, scratch);\n",
+        "\tif (!error) tb375fc_write_disabled_plist(p, scratch);\n"
+        "\tif (!error) {\n"
+        "\t\tstatic int fastboot_once_done = 0;\n"
+        "\t\tint fastboot_once = 0;\n"
+        '\t\tif (!fastboot_once_done && PE_parse_boot_argn("tb375fc-fastboot-once", &fastboot_once, sizeof(fastboot_once)) && fastboot_once != 0) {\n'
+        "\t\t\tfastboot_once_done = 1;\n"
+        "\t\t\textern int tb375fc_ufs_bcb_write(const char *cmd);\n"
+        "\t\t\textern int reboot_kernel(int howto, char *message);\n"
+        '\t\t\tint bcb_rc = tb375fc_ufs_bcb_write("bootonce-bootloader");\n'
+        '\t\t\tprintf("[REBOOT-AUDIT] tb375fc-fastboot-once: BCB rc=%d\\n", bcb_rc);\n'
+        "\t\t\tif (bcb_rc == 0) {\n"
+        '\t\t\t\t(void)reboot_kernel(0x00010400, "tb375fc-fastboot-once");\n'
+        "\t\t\t}\n"
+        "\t\t}\n"
+        "\t}\n",
+        "kern_exec.c tb375fc-fastboot-once boot-arg",
+    )
     save_and_compile(
         "bsd/kern/kern_exec.c", "bsd/DEVELOPMENT/kern_exec.o.json", kexec_txt,
         extra_flags=[

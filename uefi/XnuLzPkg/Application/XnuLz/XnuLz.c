@@ -427,6 +427,26 @@ XnuLzEntry (
   Request.Volume = RamHandle;
   Request.KernelPath = XNULZ_KERNEL_PATH;
   Request.BootArgs = XNULZ_KERNEL_ARGS;
+  {
+    /* UniXNU hands the menu entry args (Boot.c) to this image as LoadOptions. The
+     * "Restart to Fastboot" menu entry starts us with "fastboot-once": tell XNU so it writes
+     * the BCB command with its own UFS transport (UEFI has no storage driver) and resets. */
+    CONST CHAR16  *Opt = (LoadedImage != NULL) ? (CONST CHAR16 *)LoadedImage->LoadOptions : NULL;
+    UINTN          OptChars = (LoadedImage != NULL) ? (LoadedImage->LoadOptionsSize / sizeof (CHAR16)) : 0;
+    STATIC CONST CHAR16 Token[] = L"fastboot-once";
+    UINTN          TokenChars = 13;
+    UINTN          At;
+    UINTN          K;
+    for (At = 0; (Opt != NULL) && (At + TokenChars <= OptChars); At++) {
+      for (K = 0; (K < TokenChars) && (Opt[At + K] == Token[K]); K++) {
+      }
+      if (K == TokenChars) {
+        STATIC CHAR16 FastbootArgs[] = XNULZ_KERNEL_ARGS L" tb375fc-fastboot-once=1";
+        Request.BootArgs = FastbootArgs;
+        break;
+      }
+    }
+  }
   Request.Ramdisk = RamdiskBuf;
   Request.RamdiskSize = RamdiskSize;
 
