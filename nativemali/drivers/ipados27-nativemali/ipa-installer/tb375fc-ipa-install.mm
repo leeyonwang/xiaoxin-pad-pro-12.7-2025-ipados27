@@ -1752,7 +1752,7 @@ static NSDictionary *agent_file_payload(NSString *path, NSUInteger maxBytes) {
     out[@"path"] = path;
     out[@"size"] = @((long)sz);
     out[@"read"] = @(acc.length);
-    out[@"truncated"] = @(((size_t)sz > take) ? @YES : @NO);
+    out[@"truncated"] = (((size_t)sz > take) ? @YES : @NO);
     NSString *text = [[NSString alloc] initWithData:acc encoding:NSUTF8StringEncoding];
     if (!text) text = [[NSString alloc] initWithData:acc encoding:NSISOLatin1StringEncoding];
     out[@"text"] = text ?: @"";
@@ -1853,7 +1853,7 @@ static NSDictionary *agent_run_payload(NSArray<NSString *> *argvIn, NSString *cm
                 char **cargv = (char **)malloc(sizeof(char *) * (toks.count + 1));
                 if (cargv) {
                     cargv[0] = (char *)full.UTF8String;
-                    for (NSUInteger i = 1; i < toks.count; i++) cargv[i] = (char *)toks[i].UTF8String;
+                    for (NSUInteger i = 1; i < toks.count; i++) cargv[i] = (char *)[(NSString *)toks[i] UTF8String];
                     cargv[toks.count] = NULL;
                     execv(full.UTF8String, cargv);
                 }
