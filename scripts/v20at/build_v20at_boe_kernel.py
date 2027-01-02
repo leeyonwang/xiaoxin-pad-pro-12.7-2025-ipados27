@@ -2989,26 +2989,27 @@ def build_xnu_overrides(
     )
     save_and_compile("bsd/kern/kern_shutdown.c", "bsd/DEVELOPMENT/kern_shutdown.o.json", kshut_txt)
 
-    # 11c. kern_xxx.c: let the uid-501 fallback agent request fastboot-once. The kernel
-    # performs the privileged work itself (tb375fc_ufs_bcb_write + reset), so the 0x00010000
-    # howto bit bypasses suser() on this DEVELOPMENT kernel; everything else keeps the check.
+    # 11c. kern_xxx.c: the uid-501 fallback agent may request fastboot-once. The kernel itself
+    # performs the privileged work (BCB write + reset), so the 0x00010000 howto bit skips the
+    # suser() check and (where present) the MAC reboot check; every other caller keeps the rules.
     xxx_txt = (xnu_work / "bsd/kern/kern_xxx.c").read_text()
     xxx_txt = replace_exact(
         xxx_txt,
-        "\t\tif (uap->opt & RB_PANIC) {\n"
-        "\t\t\t/* clear 'error' to allow non-root users to call panic on dev/debug kernels */\n"
-        "\t\t\terror = 0;\n"
-        "\t\t} else {\n"
-        "\t\t\treturn error;\n"
-        "\t\t}\n",
-        "\t\tif ((uap->opt & RB_PANIC) || (uap->opt & 0x00010000)) {\n"
-        "\t\t\tstatic const char tb375fc_bypass_note[] __attribute__((used)) = \"tb375fc-fastboot-bypass\";\n"
-        "\t\t\t(void)tb375fc_bypass_note;\n"
-        "\t\t\terror = 0;\n"
-        "\t\t} else {\n"
-        "\t\t\treturn error;\n"
-        "\t\t}\n",
-        "kern_xxx.c fastboot-once privilege bypass",
+        "\tif ((error = suser(kauth_cred_get(), &p->p_acflag))) {\n",
+        "\tif ((uap->opt & 0x00010000) == 0 && (error = suser(kauth_cred_get(), &p->p_acflag))) {\n",
+        "kern_xxx.c fastboot-once suser bypass",
+    )
+    xxx_txt, _ = replace_if_present(
+        xxx_txt,
+        "\terror = mac_system_check_reboot(current_cached_proc_cred(p), uap->opt);\n",
+        "\tif ((uap->opt & 0x00010000) == 0) {\n\t\terror = mac_system_check_reboot(current_cached_proc_cred(p), uap->opt);\n\t}\n",
+        "kern_xxx.c fastboot-once macf bypass",
+    )
+    xxx_txt = replace_exact(
+        xxx_txt,
+        "\tif (!error) {\n\t\tOSBitOrAtomic(P_REBOOT, &p->p_flag);  /* No more signals for this proc */\n",
+        "\tif (!error) {\n\t\tstatic const char tb375fc_fastboot_bypass_note[] __attribute__((used)) = \"fastboot\" \"-once-privilege-bypass\";\n\t\t(void)tb375fc_fastboot_bypass_note;\n\t\tOSBitOrAtomic(P_REBOOT, &p->p_flag);  /* No more signals for this proc */\n",
+        "kern_xxx.c fastboot-once marker",
     )
     save_and_compile("bsd/kern/kern_xxx.c", "bsd/DEVELOPMENT/kern_xxx.o.json", xxx_txt)
 
