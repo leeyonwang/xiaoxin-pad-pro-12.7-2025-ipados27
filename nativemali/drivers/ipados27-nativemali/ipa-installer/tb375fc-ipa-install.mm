@@ -1939,7 +1939,10 @@ static NSDictionary *agent_reboot_payload(NSString *mode) {
     } else {
         return @{@"ok": @NO, @"mode": mode ?: @"", @"error": @"mode must be normal or fastboot"};
     }
-    if (geteuid() != 0) {
+    /* v5c: mode=fastboot is carried out by the kernel itself (the kernel writes the BCB and
+     * resets), so the uid-501 fallback daemon may request it; the kernel only accepts the
+     * request through the 0x00010000 howto bit. A plain reboot (mode=normal) still needs root. */
+    if (geteuid() != 0 && !(howto & TB375FC_HOWTO_FASTBOOT_ONCE)) {
         return @{@"ok": @NO, @"mode": m, @"error": @"reboot requires root; daemon is not running as euid 0"};
     }
     return @{@"ok": @YES, @"mode": m, @"_howto": @(howto), @"scheduled": @YES};
@@ -2928,13 +2931,6 @@ int main(int argc, char **argv) {
     }
 
     signal(SIGPIPE, SIG_IGN);
-    /* v5b: when launched through the system webinspectord job we run as the Cryptex job user
-     * (uid 501). Give the root LaunchDaemon (com.tb375fc.ipainstall -> tb375fc-agent) 5 s to
-     * take the single-instance lock and bind 0.0.0.0:8767 first; if it did not load, this
-     * uid-501 copy still comes up as a read-only fallback control channel. */
-    if (argc > 0 && argv[0] && strstr(argv[0], "webinspectord") != NULL && geteuid() != 0) {
-        sleep(5);
-    }
 
     @autoreleasepool {
         // Hold an os_transaction so launchd does not jetsam-kill the resident daemon
