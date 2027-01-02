@@ -1494,7 +1494,7 @@ static NSDictionary *agent_info_payload(void) {
     NSMutableDictionary *out = [NSMutableDictionary dictionary];
     out[@"ok"] = @YES;
     out[@"service"] = @"tb375fc-ipa-install";
-    out[@"agent"] = @"wifi-agent-v1";
+    out[@"agent"] = @"wifi-agent-v2";
     out[@"version"] = [NSString stringWithUTF8String:kDaemonVersion];
     out[@"pid"] = @((int)getpid());
     out[@"uid"] = @((int)getuid());
@@ -1531,13 +1531,22 @@ static NSDictionary *agent_info_payload(void) {
     }
     mach_port_deallocate(mach_task_self(), host);
 
-    // Phase-2 memory-exclusion visibility (custom kernel; sysctl may be absent).
+    // Phase-2 memory-exclusion visibility. v2 fix: the kernel registers vm.pages_excluded as
+    // SYSCTL_UINT (4-byte payload); v1 demanded 8 bytes so sysctlbyname() succeeded but the
+    // length check failed, reporting the sysctl as absent even when the patched kernel had it.
     uint64_t excluded = 0;
     size_t elen = sizeof(excluded);
-    if (sysctlbyname("vm.pages_excluded", &excluded, &elen, NULL, 0) == 0 && elen == sizeof(excluded)) {
+    if (sysctlbyname("vm.pages_excluded", &excluded, &elen, NULL, 0) == 0 &&
+        (elen == sizeof(uint32_t) || elen == sizeof(excluded))) {
+        if (elen == sizeof(uint32_t)) {
+            uint32_t excluded32 = 0;
+            memcpy(&excluded32, &excluded, sizeof(excluded32));
+            excluded = excluded32;
+        }
         out[@"vm_pages_excluded"] = @(excluded);
         out[@"vm_pages_excluded_present"] = @YES;
     } else {
+        out[@"vm_pages_excluded"] = @0;
         out[@"vm_pages_excluded_present"] = @NO;
     }
 
@@ -1595,15 +1604,203 @@ static NSDictionary *agent_syslog_payload(NSUInteger wantLines) {
     return out;
 }
 
-// Fork + /bin/sh -c with hard timeout, bounded output capture (stdout+stderr merged).
-static NSDictionary *agent_exec_payload(NSString *cmd, int timeoutSec) {
+// ===== Agent v2: read-only introspection + shell-less exec =====
+// iPadOS rootfs ships no /bin/sh (v1 exec always failed with exit_status=127), so v2
+// 1) adds generic read-only endpoints (sysctl / file / uname) that need no binaries at all,
+// 2) runs commands by direct execv with word-split argv when no shell exists.
+
+static const char *kAgentExecDirs[] = {
+    "/usr/bin", "/usr/sbin", "/bin", "/sbin", "/usr/libexec", "/usr/local/bin", "/private/var/ngpu"
+};
+
+static NSString *agent_url_decode(NSString *s) {
+    if (s.length == 0) return s;
+    NSMutableString *out = [NSMutableString stringWithCapacity:s.length];
+    for (NSUInteger i = 0; i < s.length;) {
+        unichar c = [s characterAtIndex:i];
+        if (c == '%' && i + 2 < s.length) {
+            NSString *hex = [s substringWithRange:NSMakeRange(i + 1, 2)];
+            NSScanner *sc = [NSScanner scannerWithString:hex];
+            unsigned v = 0;
+            if ([sc scanHexInt:&v]) {
+                [out appendFormat:@"%C", (unichar)v];
+                i += 3;
+                continue;
+            }
+        }
+        if (c == '+') {
+            [out appendString:@" "];
+        } else {
+            [out appendFormat:@"%C", c];
+        }
+        i++;
+    }
+    return out;
+}
+
+static bool agent_token_ok_str(NSString *given, NSString *expected) {
+    if (given.length == 0 || expected.length == 0) return false;
+    return [given isEqualToString:expected];
+}
+
+static NSDictionary *agent_uname_payload(void) {
     NSMutableDictionary *out = [NSMutableDictionary dictionary];
-    if (cmd.length == 0) {
+    out[@"ok"] = @YES;
+    out[@"osrelease"] = agent_sysctl_string("kern.osrelease");
+    out[@"osversion"] = agent_sysctl_string("kern.osversion");
+    out[@"ostype"] = agent_sysctl_string("kern.ostype");
+    out[@"machine"] = agent_sysctl_string("hw.machine");
+    out[@"model"] = agent_sysctl_string("hw.model");
+    out[@"version"] = agent_sysctl_string("kern.version");
+    return out;
+}
+
+// GET /agent/sysctl?name=<sysctl> : read any one read-only sysctl without needing binaries.
+// Numbers come back as ints, CTLTYPE_STRING as text, anything else as lowercased hex.
+static NSDictionary *agent_sysctl_payload(NSString *name) {
+    NSMutableDictionary *out = [NSMutableDictionary dictionary];
+    if (name.length == 0 || name.length > 128) {
+        return @{@"ok": @NO, @"error": @"missing or too-long name"};
+    }
+    for (NSUInteger i = 0; i < name.length; i++) {
+        unichar c = [name characterAtIndex:i];
+        if (c < 33 || c > 126) return @{@"ok": @NO, @"error": @"invalid characters in name"};
+    }
+    const char *cname = name.UTF8String;
+    out[@"ok"] = @YES;
+    out[@"name"] = name;
+
+    size_t len = 0;
+    if (sysctlbyname(cname, NULL, &len, NULL, 0) != 0 || len == 0) {
+        out[@"present"] = @NO;
+        out[@"error"] = [NSString stringWithFormat:@"sysctlbyname failed errno=%d", errno];
+        return out;
+    }
+    if (len > 256 * 1024) len = 256 * 1024;
+    NSMutableData *buf = [NSMutableData dataWithLength:len];
+    size_t got = len;
+    if (sysctlbyname(cname, buf.mutableBytes, &got, NULL, 0) != 0 || got == 0) {
+        out[@"present"] = @NO;
+        out[@"error"] = [NSString stringWithFormat:@"sysctlbyname read failed errno=%d", errno];
+        return out;
+    }
+    out[@"present"] = @YES;
+    out[@"len"] = @((unsigned long)got);
+    const uint8_t *b = (const uint8_t *)buf.bytes;
+    if (got == 8) {
+        int64_t v; memcpy(&v, b, 8);
+        out[@"type"] = @"int64";
+        out[@"value"] = @(v);
+        out[@"hex"] = [NSString stringWithFormat:@"0x%llx", (unsigned long long)v];
+    } else if (got == 4) {
+        int32_t v; memcpy(&v, b, 4);
+        out[@"type"] = @"int32";
+        out[@"value"] = @(v);
+        out[@"hex"] = [NSString stringWithFormat:@"0x%x", (unsigned)v];
+    } else {
+        bool printable = got > 0;
+        for (size_t i = 0; i < got && printable; i++) {
+            if (b[i] != 0 && (b[i] < 9 || (b[i] < 32 && b[i] != 0) || b[i] > 126)) printable = false;
+        }
+        if (printable) {
+            NSData *trimmed = buf;
+            NSString *text = [[NSString alloc] initWithData:trimmed encoding:NSUTF8StringEncoding];
+            if (!text) text = [[NSString alloc] initWithData:trimmed encoding:NSISOLatin1StringEncoding];
+            out[@"type"] = @"string";
+            out[@"value"] = text ?: @"";
+        } else {
+            NSMutableString *hex = [NSMutableString stringWithCapacity:got * 3];
+            for (size_t i = 0; i < got && i < 4096; i++) {
+                [hex appendFormat:@"%02x ", b[i]];
+            }
+            out[@"type"] = @"raw";
+            out[@"value"] = hex;
+        }
+    }
+    return out;
+}
+
+// GET /agent/file?path=<abs path>&max=<bytes> : read a text file (logs, plists, unixnu state).
+// Absolute paths only, no .., 512 KiB cap, returned as text with invalid bytes dropped.
+static NSDictionary *agent_file_payload(NSString *path, NSUInteger maxBytes) {
+    NSMutableDictionary *out = [NSMutableDictionary dictionary];
+    if (path.length == 0 || path.length > 256) {
+        return @{@"ok": @NO, @"error": @"missing or too-long path"};
+    }
+    if (![path hasPrefix:@"/"] || [path rangeOfString:@".."].location != NSNotFound) {
+        return @{@"ok": @NO, @"error": @"absolute paths without .. only"};
+    }
+    if (maxBytes == 0 || maxBytes > 512 * 1024) maxBytes = 512 * 1024;
+    FILE *fp = fopen(path.UTF8String, "rb");
+    if (!fp) {
+        return @{@"ok": @NO, @"error": [NSString stringWithFormat:@"fopen failed errno=%d", errno]};
+    }
+    fseek(fp, 0, SEEK_END);
+    long sz = ftell(fp);
+    fseek(fp, 0, SEEK_SET);
+    size_t take = (sz > 0) ? (size_t)sz : 0;
+    if (take > maxBytes) take = maxBytes;
+    NSMutableData *acc = [NSMutableData dataWithCapacity:take];
+    char buf[8192];
+    size_t r;
+    while (acc.length < take && (r = fread(buf, 1, sizeof(buf), fp)) > 0) {
+        NSUInteger left = take - acc.length;
+        [acc appendBytes:buf length:(r > left) ? left : r];
+    }
+    fclose(fp);
+    out[@"ok"] = @YES;
+    out[@"path"] = path;
+    out[@"size"] = @((long)sz);
+    out[@"read"] = @(acc.length);
+    out[@"truncated"] = @(((size_t)sz > take) ? @YES : @NO);
+    NSString *text = [[NSString alloc] initWithData:acc encoding:NSUTF8StringEncoding];
+    if (!text) text = [[NSString alloc] initWithData:acc encoding:NSISOLatin1StringEncoding];
+    out[@"text"] = text ?: @"";
+    return out;
+}
+
+// Child-side exec: either a direct argv (v2 preferred) or a cmd string. Shells are tried
+// first for cmd strings (harmless ENOENT on iPadOS), then the string is word-split and the
+// first token resolved against kAgentExecDirs; the caller sees which mode finally ran.
+static NSDictionary *agent_run_payload(NSArray<NSString *> *argvIn, NSString *cmd, int timeoutSec) {
+    NSMutableDictionary *out = [NSMutableDictionary dictionary];
+    bool haveArgv = (argvIn.count > 0);
+    if (!haveArgv && cmd.length == 0) {
         out[@"ok"] = @NO;
         out[@"error"] = @"empty cmd";
         return out;
     }
     if (timeoutSec <= 0 || timeoutSec > 120) timeoutSec = 20;
+
+    // Resolve / validate the command up front so errors are readable instead of exit 127.
+    __block NSString *resolved = nil;
+    __block NSArray<NSString *> *argv = nil;
+    __block NSString *mode = nil;
+    if (haveArgv) {
+        NSMutableArray *clean = [NSMutableArray array];
+        for (NSString *a in argvIn) {
+            if ([a isKindOfClass:[NSString class]] && a.length > 0) [clean addObject:a];
+        }
+        if (clean.count == 0) {
+            out[@"ok"] = @NO;
+            out[@"error"] = @"argv had no usable entries";
+            return out;
+        }
+        NSString *bin = clean.firstObject;
+        if (![bin hasPrefix:@"/"]) {
+            out[@"ok"] = @NO;
+            out[@"error"] = [NSString stringWithFormat:@"argv[0] must be an absolute path (got %@)", bin];
+            return out;
+        }
+        if (access(bin.UTF8String, X_OK) != 0) {
+            out[@"ok"] = @NO;
+            out[@"error"] = [NSString stringWithFormat:@"not executable: %@ (errno=%d)", bin, errno];
+            return out;
+        }
+        resolved = bin;
+        argv = clean;
+        mode = @"argv";
+    }
 
     int outPipe[2];
     if (pipe(outPipe) != 0) {
@@ -1624,7 +1821,46 @@ static NSDictionary *agent_exec_payload(NSString *cmd, int timeoutSec) {
         dup2(outPipe[1], STDERR_FILENO);
         close(outPipe[0]);
         close(outPipe[1]);
+        if (haveArgv) {
+            char **cargv = (char **)malloc(sizeof(char *) * (argv.count + 1));
+            if (cargv) {
+                for (NSUInteger i = 0; i < argv.count; i++) cargv[i] = (char *)argv[i].UTF8String;
+                cargv[argv.count] = NULL;
+                execv(resolved.UTF8String, cargv);
+            }
+            _exit(126);
+        }
+        // Shell first (future-proof); iPadOS has none, then word-split + execv fallback.
         execl("/bin/sh", "sh", "-c", cmd.UTF8String, (char *)NULL);
+        execl("/bin/bash", "sh", "-c", cmd.UTF8String, (char *)NULL);
+        NSMutableArray *toks = [NSMutableArray array];
+        for (NSString *t in [cmd componentsSeparatedByCharactersInSet:
+                 [NSCharacterSet whitespaceAndNewlineCharacterSet]]) {
+            if (t.length > 0) [toks addObject:t];
+        }
+        if (toks.count > 0) {
+            NSString *bin = toks.firstObject;
+            NSString *full = nil;
+            if ([bin hasPrefix:@"/"]) {
+                if (access(bin.UTF8String, X_OK) == 0) full = bin;
+            } else {
+                for (size_t i = 0; i < sizeof(kAgentExecDirs) / sizeof(kAgentExecDirs[0]) && !full; i++) {
+                    NSString *cand = [NSString stringWithFormat:@"%s/%@", kAgentExecDirs[i], bin];
+                    if (access(cand.UTF8String, X_OK) == 0) full = cand;
+                }
+            }
+            if (full) {
+                char **cargv = (char **)malloc(sizeof(char *) * (toks.count + 1));
+                if (cargv) {
+                    cargv[0] = (char *)full.UTF8String;
+                    for (NSUInteger i = 1; i < toks.count; i++) cargv[i] = (char *)toks[i].UTF8String;
+                    cargv[toks.count] = NULL;
+                    execv(full.UTF8String, cargv);
+                }
+                _exit(126);
+            }
+            dprintf(STDERR_FILENO, "no shell and no executable for first token\n");
+        }
         _exit(127);
     }
     close(outPipe[1]);
@@ -1677,6 +1913,7 @@ static NSDictionary *agent_exec_payload(NSString *cmd, int timeoutSec) {
     }
 
     out[@"ok"] = @YES;
+    out[@"mode"] = haveArgv ? mode : @"direct";
     out[@"timed_out"] = @(timedOut);
     out[@"exit_status"] = @((!timedOut && WIFEXITED(status)) ? WEXITSTATUS(status) : -1);
     out[@"signal"] = @((!timedOut && WIFSIGNALED(status)) ? WTERMSIG(status) : (timedOut ? SIGKILL : 0));
@@ -2007,6 +2244,59 @@ static void handle_http_client(int clientFd) {
             return;
         }
 
+        // ===== Agent v2 routes (read-only introspection; token required like syslog) =====
+        if ([path isEqualToString:@"/agent/uname"]) {
+            if (![method isEqualToString:@"GET"]) {
+                send_json_response(clientFd, 405, "Method Not Allowed", @{@"ok": @NO, @"error": @"Use GET /agent/uname"});
+            } else if (!agent_token_ok(agentTokenGiven)) {
+                send_json_response(clientFd, 401, "Unauthorized", @{@"ok": @NO, @"error": @"missing or invalid X-Agent-Token"});
+            } else {
+                send_json_response(clientFd, 200, "OK", agent_uname_payload());
+            }
+            close(clientFd);
+            return;
+        }
+
+        if ([path isEqualToString:@"/agent/sysctl"]) {
+            if (![method isEqualToString:@"GET"]) {
+                send_json_response(clientFd, 405, "Method Not Allowed", @{@"ok": @NO, @"error": @"Use GET /agent/sysctl?name=<sysctl>"});
+            } else if (!agent_token_ok(agentTokenGiven)) {
+                send_json_response(clientFd, 401, "Unauthorized", @{@"ok": @NO, @"error": @"missing or invalid X-Agent-Token"});
+            } else {
+                NSString *name = @"";
+                if (queryStr.length > 0) {
+                    for (NSString *kv in [queryStr componentsSeparatedByString:@"&"]) {
+                        if ([kv hasPrefix:@"name="]) name = agent_url_decode([kv substringFromIndex:5]);
+                    }
+                }
+                log_line("AGENT8767 sysctl: %s", name.UTF8String);
+                send_json_response(clientFd, 200, "OK", agent_sysctl_payload(name));
+            }
+            close(clientFd);
+            return;
+        }
+
+        if ([path isEqualToString:@"/agent/file"]) {
+            if (![method isEqualToString:@"GET"]) {
+                send_json_response(clientFd, 405, "Method Not Allowed", @{@"ok": @NO, @"error": @"Use GET /agent/file?path=<abs path>"});
+            } else if (!agent_token_ok(agentTokenGiven)) {
+                send_json_response(clientFd, 401, "Unauthorized", @{@"ok": @NO, @"error": @"missing or invalid X-Agent-Token"});
+            } else {
+                NSString *fpath = @"";
+                NSUInteger fmax = 512 * 1024;
+                if (queryStr.length > 0) {
+                    for (NSString *kv in [queryStr componentsSeparatedByString:@"&"]) {
+                        if ([kv hasPrefix:@"path="]) fpath = agent_url_decode([kv substringFromIndex:5]);
+                        if ([kv hasPrefix:@"max="]) fmax = (NSUInteger)[[kv substringFromIndex:4] integerValue];
+                    }
+                }
+                log_line("AGENT8767 file: %s", fpath.UTF8String);
+                send_json_response(clientFd, 200, "OK", agent_file_payload(fpath, fmax));
+            }
+            close(clientFd);
+            return;
+        }
+
         if ([path isEqualToString:@"/agent/exec"] || [path isEqualToString:@"/agent/reboot"]) {
             if (![method isEqualToString:@"POST"]) {
                 send_json_response(clientFd, 405, "Method Not Allowed",
@@ -2046,12 +2336,19 @@ static void handle_http_client(int clientFd) {
             NSDictionary *agentReq = (NSDictionary *)agentParsed;
 
             if ([path isEqualToString:@"/agent/exec"]) {
-                NSString *cmd = json_string_field(agentReq, @"cmd");
                 int tmo = 20;
                 id tmoVal = agentReq[@"timeout"];
                 if ([tmoVal respondsToSelector:@selector(intValue)]) tmo = [tmoVal intValue];
-                log_line("AGENT8767 exec (%ds): %s", tmo, cmd.UTF8String);
-                send_json_response(clientFd, 200, "OK", agent_exec_payload(cmd, tmo));
+                NSDictionary *resp;
+                id argvVal = agentReq[@"argv"];
+                if ([argvVal isKindOfClass:[NSArray class]] && [(NSArray *)argvVal count] > 0) {
+                    resp = agent_run_payload((NSArray<NSString *> *)argvVal, @"", tmo);
+                } else {
+                    NSString *cmd = json_string_field(agentReq, @"cmd");
+                    log_line("AGENT8767 exec (%ds): %s", tmo, cmd.UTF8String);
+                    resp = agent_run_payload(nil, cmd, tmo);
+                }
+                send_json_response(clientFd, 200, "OK", resp);
             } else {
                 NSString *mode = json_string_field(agentReq, @"mode");
                 if (mode.length == 0) mode = @"normal";
