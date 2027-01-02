@@ -2564,13 +2564,39 @@ def build_xnu_overrides(
         objs[out_name] = out_p
         return out_p
 
-    # 1. start.s (MT6897 Aff1:Aff0 extraction + 0x1C000000 memory clamp if present)
+    # 1. start.s (MT6897 Aff1:Aff0 extraction + 0x1C000000 memory clamp)
     start_txt = (xnu_work / "osfmk/arm64/start.s").read_text()
+    _start_patched = False
     if "and\t\tx0, x15, #0xFF" in start_txt or "and\t\tx0, x15, #0xff" in start_txt:
         start_txt = start_txt.replace("and\t\tx0, x15, #0xFF", "and\t\tx0, x15, #0xFFFF")
         start_txt = start_txt.replace("and\t\tx0, x15, #0xff", "and\t\tx0, x15, #0xffff")
-        save_and_compile("osfmk/arm64/start.s", "osfmk/DEVELOPMENT/start.o.json", start_txt)
+        _start_patched = True
         print("      [xnu] patched start.s MPIDR Aff1:Aff0", flush=True)
+    # 1b. RAM8G / 7.03 GiB window: clamp the temporary bootstrap_pagetables
+    # mapping to <= 448 MiB (0x1C000000). BOOTSTRAP_TABLE_SIZE is 8 pages; a
+    # 7.65 GiB span needs 18 pages (2 L1 + 2x8 L2), overflowing the bootstrap
+    # page tables. Ported from liimagination/UniXNU-tb375fc
+    # patches/xnu-start-s-ram8g.patch (the clamp their 8 GiB window needed).
+    if "movz\t\tx6, #0x1c00" not in start_txt:
+        _clamp_reg = re.compile(r"(^[ \t]*lsr[ \t]+x5,[ \t]+x24,[ \t]+#\(ARM_TT_L2_SHIFT\)[^\n]*\n)", re.M)
+        _clamp_m = _clamp_reg.search(start_txt)
+        assert _clamp_m is not None, "start.s: bootstrap mapping lsr not found for 0x1C000000 clamp"
+        _clamp_txt = (
+            "\t/*\n"
+            "\t * TB375FC RAM expansion: clamp temporary bootstrap_pagetables mapping to\n"
+            "\t * <= 448 MiB (0x1C000000, strictly inside DDR Mid 2 and below TEE at 0x70000000).\n"
+            "\t * HeadSize (~218 MiB for our 7.65 GiB span) fits inside 448 MiB, and arm_vm_init()\n"
+            "\t * builds cpu_tte across full BA_MEM_SIZE skipping darwinboot-memory-excluded.\n"
+            "\t */\n"
+            "\tmovz\t\tx6, #0x1c00, lsl #16\n"
+            "\tcmp\t\tx24, x6\n"
+            "\tcsel\t\tx24, x6, x24, hi\n"
+        )
+        start_txt = start_txt[:_clamp_m.start()] + _clamp_txt + start_txt[_clamp_m.start():]
+        _start_patched = True
+        print("      [xnu] patched start.s bootstrap clamp 448 MiB", flush=True)
+    if _start_patched:
+        save_and_compile("osfmk/arm64/start.s", "osfmk/DEVELOPMENT/start.o.json", start_txt)
 
     # 2. machine_routines_apple.c (ml_default_jop_pid -> 1 under HAS_NATIVE_PAC)
     mra_txt = (xnu_work / "osfmk/arm/machine_routines_apple.c").read_text()

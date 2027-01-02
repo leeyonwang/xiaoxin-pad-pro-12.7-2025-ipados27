@@ -47,177 +47,80 @@
 STATIC
 EFI_MEMORY_REGION_DESCRIPTOR
 gMemoryDescriptor[] = {
-  // Name, Address, Length, HobOption, ResourceType, ResourceAttribute, MemoryType, ArmAttribute
 
   //
-  // --- DDR, exactly as Linux reports it in hw-tmp/iomem.txt ---------------
+  // --- DRAM map generated from THIS unit (HA2BB2PJ) live data 2027-01-02 ---
   //
-  // The first three addresses are rewritten at run time from
-  // PcdFdBaseAddress / PcdFdSize, so only they carry a placeholder.
-  // Each Conv entry mirrors one "System RAM" interval of /proc/iomem; each
-  // Reserv entry mirrors an interval Linux lists as "reserved" or the live
-  // tree declares under /reserved-memory. The MMU map therefore reproduces
-  // the map Android runs with.
+  // Sources: out/android_iomem/iomem.txt (full /proc/iomem, Android 16, root adb)
+  //          out/android_iomem/fdt_summary.txt (live /sys/firmware/fdt: /memory
+  //          reg = 0x40000000/0x200000000, 45 /reserved-memory nodes = 0.38 GiB)
+  // Every System RAM interval of iomem is Conv (minus nested reserved holes); every
+  // reserved interval is Reserv. [0x48180000, 0x240000000) is tiled with no gap and
+  // no overlap. The previous table was the author's HA2CXN73 map: it left
+  // 0x9FFFF000..0x130000000 and 0x23BC00000..0x240000000 undescribed and marked some
+  // real reservations Conv (AEE LK, TEE secmem, MCUPM). Those are Reserv here.
   //
 
-  // 0x40000000-0x4807ffff (System RAM)
-  // The three UEFI entries below are rewritten from PcdFdBaseAddress /
-  // PcdFdSize at run time; the numbers here are only placeholders that the
-  // sort step needs. Their real extent is FD_BASE .. 0x47c00000, whatever the
-  // configured FD size is.
-  {"UEFI FD",            0x40000000, 0x00800000, AddMem, SYS_MEM, SYS_MEM_CAP, BsCode, WRITE_BACK},    // FD_BASE / FD_SIZE
-  {"UEFI Stack",         0x40800000, 0x00040000, AddMem, SYS_MEM, SYS_MEM_CAP, BsData, WRITE_BACK},    // FD end
-  {"DXE Heap",           0x40840000, 0x073C0000, AddMem, SYS_MEM, SYS_MEM_CAP, Conv,   WRITE_BACK},    // FD end + stack .. 0x47c00000
-  {"DDR Kernel Tail",    0x47C00000, 0x00080000, AddMem, SYS_MEM, SYS_MEM_CAP, Conv,   WRITE_BACK_XN}, // 0x47c00000-0x47c7ffff
-  // LK DTB + tags. E3: dtb_addr 0x47c80000, dt payload 411812 bytes.
-  // E1: "47c80000-47d15fff : reserved". The entry spans the whole 4 MiB LK
-  // DTB mblock so the DXE heap cannot reach it.
-  {"LK DTB",             0x47C80000, 0x00400000, AddMem, MEM_RES, SYS_MEM_CAP, Reserv, WRITE_BACK},    // 0x47c80000-0x4807ffff
-  // 0x48080000-0x4817ffff (reserved, E1)
-  {"AEE Debug KInfo",    0x48080000, 0x00010000, AddMem, MEM_RES, SYS_MEM_CAP, Reserv, WRITE_BACK},    // E2 /reserved-memory/mblock-1
-  {"PStore",             0x48090000, 0x000E0000, AddMem, MEM_RES, SYS_MEM_CAP, Reserv, WRITE_BACK},    // E2 /reserved-memory/mblock-2
-  {"MiniRdDump",         0x48170000, 0x00010000, AddMem, MEM_RES, SYS_MEM_CAP, Reserv, WRITE_BACK},    // E2 /reserved-memory/mblock-3
-
-  // 0x48180000-0x48400fff (System RAM, E1)
-  {"DDR Mid 0",          0x48180000, 0x00280000, AddMem, SYS_MEM, SYS_MEM_CAP, Conv,   WRITE_BACK_XN}, // 0x48180000-0x483fffff
-  // 4 KiB hole the kernel does not report in /proc/iomem; the device tree is
-  // the source: E2 /reserved-memory/mblock-6-crypto_hw 0x48401000/0x1000.
-  {"Crypto HW",          0x48401000, 0x00001000, AddMem, MEM_RES, SYS_MEM_CAP, Reserv, WRITE_BACK},
-
-  // 0x48402000-0x487fffff (System RAM, E1)
-  {"DDR Mid 1",          0x48402000, 0x003FE000, AddMem, SYS_MEM, SYS_MEM_CAP, Conv,   WRITE_BACK_XN}, // 0x48402000-0x487fffff
-
-  // 0x48800000-0x489fffff (reserved, E1) - E2 /reserved-memory/mblock-4-BL31-reserved
-  {"BL31",               0x48800000, 0x00200000, AddMem, MEM_RES, SYS_MEM_CAP, Reserv, WRITE_BACK},
-
-  // 0x48a00000-0x6fffdfff (System RAM, E1) up to the LK ramdisk window
-  {"DDR Mid 2",          0x48A00000, 0x1E500000, AddMem, SYS_MEM, SYS_MEM_CAP, Conv,   WRITE_BACK_XN}, // 0x48a00000-0x66efffff
-  // LK boot ramdisk. E2 /chosen: linux,initrd-start 0x66f00000,
-  // linux,initrd-end 0x68b246ed; E3 ramdisk_addr 0x66f00000.
-  {"Boot Ramdisk",       0x66F00000, 0x04000000, AddMem, MEM_RES, SYS_MEM_CAP, Reserv, WRITE_BACK},    // 0x66f00000-0x6aefffff
-  {"DDR Mid 3",          0x6AF00000, 0x04FFE000, AddMem, SYS_MEM, SYS_MEM_CAP, Conv,   WRITE_BACK_XN}, // 0x6af00000-0x6fffdfff
-
-  // 0x6fffe000-0x6fffefff (reserved, E1) - E2 mblock-12-security_dice_common
-  {"Security Dice",      0x6FFFE000, 0x00001000, AddMem, MEM_RES, SYS_MEM_CAP, Reserv, WRITE_BACK},
-  // 0x6ffff000-0x6fffffff (System RAM, E1)
-  {"DDR Mid 4",          0x6FFFF000, 0x00001000, AddMem, SYS_MEM, SYS_MEM_CAP, Conv,   WRITE_BACK_XN},
-
-  // 0x70000000-0x74ffffff (reserved, E1) - E2 mblock-24-tee-reserved
-  {"TEE Reserved",       0x70000000, 0x05000000, AddMem, MEM_RES, SYS_MEM_CAP, Reserv, WRITE_BACK},
-
-  // 0x75000000-0x7bffffff (System RAM, E1)
-  {"DDR High 0",         0x75000000, 0x07000000, AddMem, SYS_MEM, SYS_MEM_CAP, Conv,   WRITE_BACK_XN},
-
-  // 0x7c000000-0x7d22ffff (reserved, E1) - E2 mblock-35-adsp_image_reserved
-  {"ADSP Reserved",      0x7C000000, 0x01230000, AddMem, MEM_RES, SYS_MEM_CAP, Reserv, WRITE_BACK},
-
-  // 0x7d230000-0x7ebfffff (System RAM, E1)
-  {"DDR High 1",         0x7D230000, 0x019D0000, AddMem, SYS_MEM, SYS_MEM_CAP, Conv,   WRITE_BACK_XN},
-
-  // 0x7ec00000-0x7fdfffff (reserved, E1)
-  {"GPU MPU Table",      0x7EC00000, 0x00600000, AddMem, MEM_RES, SYS_MEM_CAP, Reserv, WRITE_BACK},    // E2 mblock-37-me_GPUmputab_PMA
-  {"GPU Reserved",       0x7F200000, 0x00500000, AddMem, MEM_RES, SYS_MEM_CAP, Reserv, WRITE_BACK},    // E2 mblock-13-me_gpu_reserved
-  // 0x7f700000-0x7fdfffff (System RAM, E1)
-  {"DDR High 2",         0x7F700000, 0x00700000, AddMem, SYS_MEM, SYS_MEM_CAP, Conv,   WRITE_BACK_XN},
-
-  // 0x7fe00000-0x7fe6ffff (System RAM, E1)
-  {"DDR High 3",         0x7FE00000, 0x00070000, AddMem, SYS_MEM, SYS_MEM_CAP, Conv,   WRITE_BACK_XN},
-  // 0x7fe70000-0x7ffeffff (reserved, E1) - E2 mblock-43-me_GPUEB_SHARED
-  {"GPUEB Shared",       0x7FE70000, 0x00180000, AddMem, MEM_RES, SYS_MEM_CAP, Reserv, WRITE_BACK},
-
-  // 0x7fff0000-0x7fffdfff (System RAM, E1) with a reserved 4 KiB hole
-  {"DDR High 4",         0x7FFF0000, 0x0000B000, AddMem, SYS_MEM, SYS_MEM_CAP, Conv,   WRITE_BACK_XN}, // 0x7fff0000-0x7fffafff
-  {"EMI MBIST Buf",      0x7FFFF000, 0x00001000, AddMem, MEM_RES, SYS_MEM_CAP, Reserv, WRITE_BACK},    // E2 mblock-9-emi_mbist_buf
-
-  // 0x80000000-0x800fffff (reserved, E1) - E2 mblock-31-mm_ccu_reserved
-  {"MM CCU",             0x80000000, 0x00100000, AddMem, MEM_RES, SYS_MEM_CAP, Reserv, WRITE_BACK},
-
-  // 0x80100000-0x8cbfffff (System RAM, E1)
-  {"DDR High 5",         0x80100000, 0x0CB00000, AddMem, SYS_MEM, SYS_MEM_CAP, Conv,   WRITE_BACK_XN},
-
-  // 0x8cc00000-0x8ed1ffff (reserved, E1)
-  {"CONNSYS EMI",        0x8CC00000, 0x00D00000, AddMem, MEM_RES, SYS_MEM_CAP, Reserv, WRITE_BACK},    // E2 mblock-38-consys_emi_reserved
-  {"WiFi Reserve",       0x8D900000, 0x01400000, AddMem, MEM_RES, SYS_MEM_CAP, Reserv, WRITE_BACK},    // E2 mblock-39 shared-dma-pool wifi
-  {"SCP EMI",            0x8ED00000, 0x00020000, AddMem, MEM_RES, SYS_MEM_CAP, Reserv, WRITE_BACK},    // E2 mblock-40-scp_emi_reserved
-
-  // 0x8ed20000-0x8ed4ffff (System RAM, E1) - 192 KiB between two reservations
-  {"DDR High 6",         0x8ED20000, 0x00030000, AddMem, SYS_MEM, SYS_MEM_CAP, Conv,   WRITE_BACK_XN},
-
-  // 0x8ed50000-0x8f8fffff (reserved, E1)
-  {"APU RV Coredump",    0x8ED50000, 0x002B0000, AddMem, MEM_RES, SYS_MEM_CAP, Reserv, WRITE_BACK},    // E2 mblock-33
-  {"SCP Share",          0x8F000000, 0x00898000, AddMem, MEM_RES, SYS_MEM_CAP, Reserv, WRITE_BACK},    // E2 mblock-30-reserve-memory-scp_share
-  {"DDR High 7",         0x8F898000, 0x00068000, AddMem, SYS_MEM, SYS_MEM_CAP, Conv,   WRITE_BACK_XN}, // 0x8f898000-0x8f8fffff
-
-  // 0x8f900000-0x8fffffff (reserved, E1)
-  {"APU SAPU",           0x8F900000, 0x00100000, AddMem, MEM_RES, SYS_MEM_CAP, Reserv, WRITE_BACK},    // E2 mblock-34-apu_sapu_apurvgzctrlshm
-  {"APU RV Secure",      0x8FA00000, 0x00600000, AddMem, MEM_RES, SYS_MEM_CAP, Reserv, WRITE_BACK},    // E2 mblock-32-apu_apusys-rv_secure
-
-  // 0x90000000-0x9f06efff (System RAM, E1)
-  {"DDR High 8",         0x90000000, 0x0F06F000, AddMem, SYS_MEM, SYS_MEM_CAP, Conv,   WRITE_BACK_XN},
-
-  // 0x9f06f000-0x9fffefff (reserved, E1)
-  {"SSPM AP Shared",     0x9F06F000, 0x00110000, AddMem, MEM_RES, SYS_MEM_CAP, Reserv, WRITE_BACK},    // E2 mblock-45-sspm_ap-shared
-  {"MET Res Ram",        0x9F17F000, 0x00C00000, AddMem, MEM_RES, SYS_MEM_CAP, Reserv, WRITE_BACK},    // E2 mblock-28-debug_met_res-ram
-  {"SSPM Reserved",      0x9FD7F000, 0x00280000, AddMem, MEM_RES, SYS_MEM_CAP, Reserv, WRITE_BACK},    // E2 mblock-21-SSPM-reserved
-
-  //
-  // --- Framebuffer handed over by LK -------------------------------------
-  //
-  // LK reserves the whole 62.56 MiB window and reports its base:
-  //   E2 /chosen: atag,videolfb-fb_base_l = 0xfc16f000, atag,videolfb-fb_base_h = 0,
-  //              atag,videolfb-vramSize  = 0x3e90000,
-  //              atag,lcmname = "nt36532_dsi_vdo_144hz_tianma_lcm_drv".
-  //   E2 /reserved-memory/mblock-14-framebuffer: <0 0xfc16f000 0 0x3e90000>.
-  //   E1: "fc16f000-ffffefff : reserved".
-  //
-  // That window is NOT a single buffer. It is three 2944x1840x32 frames:
-  //   frame size = 2944 * 1840 * 4 = 0x14AA000 (21,667,840 bytes)
-  //   3 * 0x14AA000 = 0x3DFE000, plus a 0x92000 tail to the 0x3E90000 end.
-  //
-  // MEASURED ON THE UNIT (beacon6 and beacon7, 2026-11-07): the panel does
-  // not scan frame 0. It scans frame 1, at 0xfc16f000 + 0x14AA000.
-  //   beacon6 painted frame 0 red, frame 1 green, frame 2 blue with 1/2/3
-  //   marker squares; the panel showed green on top with frame 1's two
-  //   squares, and blue underneath starting at 95% with frame 2's squares.
-  //   beacon7 then painted colour bars into frame 1 only and the panel showed
-  //   them upright and correctly placed. Frame 0 was never visible.
-  //
-  // Programming the reported base therefore leaves the menu drawing into a
-  // buffer that is never scanned out - which is exactly why every firmware
-  // build so far rendered a black screen while every GOP call succeeded.
-  //
-  // The window is covered by four descriptors with NO gaps, because a hole in
-  // the memory map leaves DXE trying to manage pages it has no descriptor for
-  // (measured on 2026-11-07: declaring only frames 0 and 1, i.e. stopping at
-  // 0xFEAC3000, produced an immediate data abort with FAR=0, ISS=0x45).
-  //
-  //   0xFC16F000  0x014AA000  frame 0  (LK leaves its logo here; not scanned)
-  //   0xFD619000  0x029E6000  frame 1 + frame 2 + tail -> "Display Reserved"
-  //   0xFFFFF000  -           end of LK's window
-  //
-  // "Display Reserved" starts at frame 1 because that is the frame the panel
-  // actually scans (beacon6/beacon7), and it runs to the end of the window so
-  // that the four descriptors tile the whole 0x3E90000 reservation.
-  //
-  // SimpleFbDxe and FrameBufferSerialPortLib both find this region by the
-  // literal name "Display Reserved", so both draw from frame 1.
-  {"Display Frame 0",    0xFC16F000, 0x014AA000, AddMem, MEM_RES, SYS_MEM_CAP, Reserv, WRITE_THROUGH_XN},
-  //
-  // The name here must stay "Display Reserved": FrameBufferSerialPortLib looks
-  // its console surface up by that literal string, and if the lookup fails the
-  // serial port never initialises, which takes the whole ConOut/ConIn stack
-  // down with it and hangs BDS on the vendor logo (measured on 2026-11-07 by
-  // renaming the region to "Display Scanout").
-  //
-  // The console therefore does share this buffer with the menu. That conflict
-  // is handled on the menu side instead, by yielding the panel once the UI owns
-  // it and by logging before drawing rather than after (see UniXNULogYieldPanel
-  // in Main.c and the ordering in Menu.c).
-  //
-  {"Display Reserved",   0xFD619000, 0x029E6000, AddMem, MEM_RES, SYS_MEM_CAP, Reserv, WRITE_THROUGH_XN},
-
-  // 0x130000000-0x23bbfffff (4.18 GiB contiguous System RAM, zero FDT /reserved-memory holes on HA2CXN73)
-  {"DDR Upper 4G",       0x130000000, 0x10BC00000, AddMem, SYS_MEM, SYS_MEM_CAP, Conv,   WRITE_BACK_XN},
+  {"UEFI FD",0x40000000,0x00800000, AddMem, SYS_MEM, SYS_MEM_CAP, BsCode, WRITE_BACK}, // FD_BASE / FD_SIZE (rewritten at run time)
+  {"UEFI Stack",0x40800000,0x00040000, AddMem, SYS_MEM, SYS_MEM_CAP, BsData, WRITE_BACK}, // FD end (rewritten at run time)
+  {"DXE Heap",0x40840000,0x073C0000, AddMem, SYS_MEM, SYS_MEM_CAP, Conv,   WRITE_BACK}, // FD end + stack .. 0x47c00000 (rewritten at run time)
+  {"DDR Kernel Tail",0x47C00000,0x00080000, AddMem, SYS_MEM, SYS_MEM_CAP, Conv,   WRITE_BACK_XN}, // 0x47c00000-0x47c7ffff
+  {"LK DTB",0x47C80000,0x00400000, AddMem, SYS_MEM, SYS_MEM_CAP, Reserv, WRITE_BACK}, // 0x47c80000-0x4807ffff (LK dtb/tags)
+  {"AEE Debug KInfo",0x48080000,0x00010000, AddMem, SYS_MEM, SYS_MEM_CAP, Reserv, WRITE_BACK}, // mblock-1
+  {"PStore",0x48090000,0x000E0000, AddMem, SYS_MEM, SYS_MEM_CAP, Reserv, WRITE_BACK}, // mblock-2
+  {"MiniRdDump",0x48170000,0x00010000, AddMem, SYS_MEM, SYS_MEM_CAP, Reserv, WRITE_BACK}, // mblock-3
+  {"DDR RAM 01",0x048180000,0x00281000, AddMem, SYS_MEM, SYS_MEM_CAP, Conv,   WRITE_BACK_XN}, // iomem System RAM 0x48180000-0x48400fff (2.50 MiB)
+  {"Reserved 01",0x048401000,0x00001000, AddMem, MEM_RES, SYS_MEM_CAP, Reserv, WRITE_BACK}, // iomem reserved 0x48401000-0x48401fff (0.00 MiB)
+  {"DDR RAM 02",0x048402000,0x003FE000, AddMem, SYS_MEM, SYS_MEM_CAP, Conv,   WRITE_BACK_XN}, // iomem System RAM 0x48402000-0x487fffff (3.99 MiB)
+  {"Reserved 02",0x048800000,0x00200000, AddMem, MEM_RES, SYS_MEM_CAP, Reserv, WRITE_BACK}, // iomem reserved 0x48800000-0x489fffff (2.00 MiB)
+  {"DDR RAM 03",0x048A00000,0x1E500000, AddMem, SYS_MEM, SYS_MEM_CAP, Conv,   WRITE_BACK_XN}, // iomem System RAM 0x48a00000-0x66efffff (485.00 MiB)
+  {"Boot Ramdisk",0x66F00000,0x04000000, AddMem, MEM_RES, SYS_MEM_CAP, Reserv, WRITE_BACK}, // LK vendor_boot ramdisk 0x66f00000-0x6aefffff (64 MiB; 53.2 MB payload fits)
+  {"DDR RAM 04",0x06AF00000,0x050FE000, AddMem, SYS_MEM, SYS_MEM_CAP, Conv,   WRITE_BACK_XN}, // iomem System RAM 0x6af00000-0x6fffdfff (80.99 MiB)
+  {"Reserved 03",0x06FFFE000,0x00001000, AddMem, MEM_RES, SYS_MEM_CAP, Reserv, WRITE_BACK}, // iomem reserved 0x6fffe000-0x6fffefff (0.00 MiB)
+  {"DDR RAM 05",0x06FFFF000,0x00001000, AddMem, SYS_MEM, SYS_MEM_CAP, Conv,   WRITE_BACK_XN}, // iomem System RAM 0x6ffff000-0x6fffffff (0.00 MiB)
+  {"Reserved 04",0x070000000,0x05000000, AddMem, MEM_RES, SYS_MEM_CAP, Reserv, WRITE_BACK}, // iomem reserved 0x70000000-0x74ffffff (80.00 MiB)
+  {"DDR RAM 06",0x075000000,0x07000000, AddMem, SYS_MEM, SYS_MEM_CAP, Conv,   WRITE_BACK_XN}, // iomem System RAM 0x75000000-0x7bffffff (112.00 MiB)
+  {"Reserved 05",0x07C000000,0x01230000, AddMem, MEM_RES, SYS_MEM_CAP, Reserv, WRITE_BACK}, // iomem reserved 0x7c000000-0x7d22ffff (18.19 MiB)
+  {"DDR RAM 07",0x07D230000,0x00DD0000, AddMem, SYS_MEM, SYS_MEM_CAP, Conv,   WRITE_BACK_XN}, // iomem System RAM 0x7d230000-0x7dffffff (13.81 MiB)
+  {"Reserved 06",0x07E000000,0x00800000, AddMem, MEM_RES, SYS_MEM_CAP, Reserv, WRITE_BACK}, // iomem reserved 0x7e000000-0x7e7fffff (8.00 MiB)
+  {"DDR RAM 08",0x07E800000,0x00400000, AddMem, SYS_MEM, SYS_MEM_CAP, Conv,   WRITE_BACK_XN}, // iomem System RAM 0x7e800000-0x7ebfffff (4.00 MiB)
+  {"Reserved 07",0x07EC00000,0x01200000, AddMem, MEM_RES, SYS_MEM_CAP, Reserv, WRITE_BACK}, // iomem reserved 0x7ec00000-0x7fdfffff (18.00 MiB)
+  {"DDR RAM 09",0x07FE00000,0x00070000, AddMem, SYS_MEM, SYS_MEM_CAP, Conv,   WRITE_BACK_XN}, // iomem System RAM 0x7fe00000-0x7fe6ffff (0.44 MiB)
+  {"Reserved 08",0x07FE70000,0x00180000, AddMem, MEM_RES, SYS_MEM_CAP, Reserv, WRITE_BACK}, // iomem reserved 0x7fe70000-0x7ffeffff (1.50 MiB)
+  {"DDR RAM 10",0x07FFF0000,0x0000B000, AddMem, SYS_MEM, SYS_MEM_CAP, Conv,   WRITE_BACK_XN}, // iomem System RAM 0x7fff0000-0x7fffafff (0.04 MiB)
+  {"Reserved 09",0x07FFFB000,0x00105000, AddMem, MEM_RES, SYS_MEM_CAP, Reserv, WRITE_BACK}, // iomem reserved 0x7fffb000-0x800fffff (1.02 MiB)
+  {"DDR RAM 11",0x080100000,0x0CB00000, AddMem, SYS_MEM, SYS_MEM_CAP, Conv,   WRITE_BACK_XN}, // iomem System RAM 0x80100000-0x8cbfffff (203.00 MiB)
+  {"Reserved 10",0x08CC00000,0x02120000, AddMem, MEM_RES, SYS_MEM_CAP, Reserv, WRITE_BACK}, // iomem reserved 0x8cc00000-0x8ed1ffff (33.13 MiB)
+  {"DDR RAM 12",0x08ED20000,0x00030000, AddMem, SYS_MEM, SYS_MEM_CAP, Conv,   WRITE_BACK_XN}, // iomem System RAM 0x8ed20000-0x8ed4ffff (0.19 MiB)
+  {"Reserved 11",0x08ED50000,0x00B48000, AddMem, MEM_RES, SYS_MEM_CAP, Reserv, WRITE_BACK}, // iomem reserved 0x8ed50000-0x8f897fff (11.28 MiB)
+  {"DDR RAM 13",0x08F898000,0x00068000, AddMem, SYS_MEM, SYS_MEM_CAP, Conv,   WRITE_BACK_XN}, // iomem System RAM 0x8f898000-0x8f8fffff (0.41 MiB)
+  {"Reserved 12",0x08F900000,0x00700000, AddMem, MEM_RES, SYS_MEM_CAP, Reserv, WRITE_BACK}, // iomem reserved 0x8f900000-0x8fffffff (7.00 MiB)
+  {"DDR RAM 14",0x090000000,0x0F06F000, AddMem, SYS_MEM, SYS_MEM_CAP, Conv,   WRITE_BACK_XN}, // iomem System RAM 0x90000000-0x9f06efff (240.43 MiB)
+  {"Reserved 13",0x09F06F000,0x00F90000, AddMem, MEM_RES, SYS_MEM_CAP, Reserv, WRITE_BACK}, // iomem reserved 0x9f06f000-0x9fffefff (15.56 MiB)
+  {"DDR RAM 15",0x09FFFF000,0x1EB01000, AddMem, SYS_MEM, SYS_MEM_CAP, Conv,   WRITE_BACK_XN}, // iomem System RAM 0x9ffff000-0xbeafffff (491.00 MiB)
+  {"Reserved 14",0x0BEB00000,0x01500000, AddMem, MEM_RES, SYS_MEM_CAP, Reserv, WRITE_BACK}, // iomem reserved 0xbeb00000-0xbfffffff (21.00 MiB)
+  {"DDR RAM 16",0x0C0000000,0x37000000, AddMem, SYS_MEM, SYS_MEM_CAP, Conv,   WRITE_BACK_XN}, // iomem System RAM 0xc0000000-0xf6ffffff (880.00 MiB)
+  {"Reserved 15",0x0F7000000,0x01530000, AddMem, MEM_RES, SYS_MEM_CAP, Reserv, WRITE_BACK}, // iomem reserved 0xf7000000-0xf852ffff (21.19 MiB)
+  {"DDR RAM 17",0x0F8530000,0x00ED0000, AddMem, SYS_MEM, SYS_MEM_CAP, Conv,   WRITE_BACK_XN}, // iomem System RAM 0xf8530000-0xf93fffff (14.81 MiB)
+  {"Reserved 16",0x0F9400000,0x00300000, AddMem, MEM_RES, SYS_MEM_CAP, Reserv, WRITE_BACK}, // iomem reserved 0xf9400000-0xf96fffff (3.00 MiB)
+  {"DDR RAM 18",0x0F9700000,0x00100000, AddMem, SYS_MEM, SYS_MEM_CAP, Conv,   WRITE_BACK_XN}, // iomem System RAM 0xf9700000-0xf97fffff (1.00 MiB)
+  {"Reserved 17",0x0F9800000,0x00280000, AddMem, MEM_RES, SYS_MEM_CAP, Reserv, WRITE_BACK}, // iomem reserved 0xf9800000-0xf9a7ffff (2.50 MiB)
+  {"DDR RAM 19",0x0F9A80000,0x00380000, AddMem, SYS_MEM, SYS_MEM_CAP, Conv,   WRITE_BACK_XN}, // iomem System RAM 0xf9a80000-0xf9dfffff (3.50 MiB)
+  {"Reserved 18",0x0F9E00000,0x02200000, AddMem, MEM_RES, SYS_MEM_CAP, Reserv, WRITE_BACK}, // iomem reserved 0xf9e00000-0xfbffffff (34.00 MiB)
+  {"DDR RAM 20",0x0FC000000,0x0012F000, AddMem, SYS_MEM, SYS_MEM_CAP, Conv,   WRITE_BACK_XN}, // iomem System RAM 0xfc000000-0xfc12efff (1.18 MiB)
+  {"SLBC Shared",0xFC12F000,0x00040000, AddMem, MEM_RES, SYS_MEM_CAP, Reserv, WRITE_BACK}, // mblock-44 platform-debug_slbc_shared 0xFC12F000-0xFC16EFFF
+  {"Display Frame 0",0xFC16F000,0x014AA000, AddMem, MEM_RES, SYS_MEM_CAP, Reserv, WRITE_THROUGH_XN}, // framebuffer frame 0 (LK-reserved 0xFC16F000-0xFFFFEFFF)
+  {"Display Reserved",0xFD619000,0x029E6000, AddMem, MEM_RES, SYS_MEM_CAP, Reserv, WRITE_THROUGH_XN}, // framebuffer frame 1 + 2 + tail (scanned out; serial console surface; name is load-bearing)
+  {"DDR RAM 21",0x0FFFFF000,0x2FE21000, AddMem, SYS_MEM, SYS_MEM_CAP, Conv,   WRITE_BACK_XN}, // iomem System RAM 0xfffff000-0x12fe1ffff (766.13 MiB)
+  {"Reserved 19",0x12FE20000,0x001E0000, AddMem, MEM_RES, SYS_MEM_CAP, Reserv, WRITE_BACK}, // iomem reserved 0x12fe20000-0x12fffffff (1.88 MiB)
+  {"DDR RAM 22",0x130000000,0x06000000, AddMem, SYS_MEM, SYS_MEM_CAP, Conv,   WRITE_BACK_XN}, // iomem System RAM 0x130000000-0x135ffffff (96.00 MiB)
+  {"Reserved 20",0x136000000,0x0A000000, AddMem, MEM_RES, SYS_MEM_CAP, Reserv, WRITE_BACK}, // iomem reserved 0x136000000-0x13fffffff (160.00 MiB)
+  {"DDR RAM 23",0x140000000,0xF2110000, AddMem, SYS_MEM, SYS_MEM_CAP, Conv,   WRITE_BACK_XN}, // iomem System RAM 0x140000000-0x23210ffff (3873.06 MiB)
+  {"Reserved 21",0x232110000,0x08CF0000, AddMem, MEM_RES, SYS_MEM_CAP, Reserv, WRITE_BACK}, // iomem reserved 0x232110000-0x23adfffff (140.94 MiB)
+  {"DDR RAM 24",0x23AE00000,0x00078000, AddMem, SYS_MEM, SYS_MEM_CAP, Conv,   WRITE_BACK_XN}, // iomem System RAM 0x23ae00000-0x23ae77fff (0.47 MiB)
+  {"Reserved 22",0x23AE78000,0x00001000, AddMem, MEM_RES, SYS_MEM_CAP, Reserv, WRITE_BACK}, // iomem reserved 0x23ae78000-0x23ae78fff (0.00 MiB)
+  {"DDR RAM 25",0x23AE79000,0x00002000, AddMem, SYS_MEM, SYS_MEM_CAP, Conv,   WRITE_BACK_XN}, // iomem System RAM 0x23ae79000-0x23ae7afff (0.01 MiB)
+  {"Reserved 23",0x23AE7B000,0x05185000, AddMem, MEM_RES, SYS_MEM_CAP, Reserv, WRITE_BACK}, // iomem reserved 0x23ae7b000-0x23fffffff (81.52 MiB)
 
   //
   // --- Register windows ---------------------------------------------------
